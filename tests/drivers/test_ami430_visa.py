@@ -21,7 +21,12 @@ from qcodes.instrument_drivers.american_magnetics import (
     AMIModel430,
     AMIModel4303D,
 )
-from qcodes.math_utils import FieldVector
+from qcodes.math_utils import (
+    CartesianVector,
+    CylindricalVector,
+    FieldVector,
+    SphericalVector,
+)
 from qcodes.utils.types import (
     numpy_concrete_floats,
     numpy_concrete_ints,
@@ -630,6 +635,166 @@ def test_measured(
     assert np.allclose(cylindrical, [cylindrical_rho, spherical_phi, cartesian_z])
 
 
+_SINGLE_COMPONENTS = ("x", "y", "z", "field", "theta", "phi", "rho")
+_VECTORS = {
+    "cartesian": CartesianVector,
+    "spherical": SphericalVector,
+    "cylindrical": CylindricalVector,
+}
+
+
+def test_component_and_vector_types(current_driver: AMIModel4303D) -> None:
+    # single components are plain floats while the coordinate vectors are
+    # named tuples of three floats, both for the set points and the measured
+    # values
+    current_driver.cartesian((0.1, 0.2, 0.3))
+
+    for name in _SINGLE_COMPONENTS:
+        for parameter_name in (name, f"{name}_measured"):
+            value = current_driver.parameters[parameter_name]()
+            assert isinstance(value, float), parameter_name
+
+    for name, vector_type in _VECTORS.items():
+        for parameter_name in (name, f"{name}_measured"):
+            value = current_driver.parameters[parameter_name]()
+            assert type(value) is vector_type, parameter_name
+            assert len(value) == 3
+            assert all(isinstance(component, float) for component in value)
+
+
+def test_vector_components_by_name(current_driver: AMIModel4303D) -> None:
+    current_driver.cartesian((0.1, 0.2, 0.3))
+
+    cartesian = current_driver.cartesian_measured()
+    assert (cartesian.x, cartesian.y, cartesian.z) == pytest.approx((0.1, 0.2, 0.3))
+
+    spherical = current_driver.spherical()
+    # the settable vectors are typed as what they accept, so narrow the type
+    assert isinstance(spherical, SphericalVector)
+    assert spherical.field == pytest.approx(current_driver.field())
+    assert spherical.theta == pytest.approx(current_driver.theta())
+    assert spherical.phi == pytest.approx(current_driver.phi())
+
+    cylindrical = current_driver.cylindrical_measured()
+    assert cylindrical.rho == pytest.approx(current_driver.rho_measured())
+    assert cylindrical.z == pytest.approx(0.3)
+
+    # named tuples compare equal to plain tuples
+    assert current_driver.cartesian() == tuple(current_driver.cartesian())
+
+
+def test_set_single_component(current_driver: AMIModel4303D) -> None:
+    current_driver.cartesian((0.1, 0.2, 0.3))
+
+    current_driver.x(0.4)
+    current_driver.field(0.5)
+
+    assert np.isclose(current_driver.field(), 0.5)
+    assert np.isclose(current_driver.field_measured(), 0.5)
+    # setting the field magnitude keeps the direction of (0.4, 0.2, 0.3)
+    direction = np.array([0.4, 0.2, 0.3]) / np.linalg.norm([0.4, 0.2, 0.3])
+    assert np.allclose(current_driver.cartesian(), 0.5 * direction)
+
+
+def _field_units(driver: AMIModel4303D) -> set[str]:
+    field_parameters = (
+        driver.cartesian,
+        driver.x,
+        driver.y,
+        driver.z,
+        driver.field,
+        driver.rho,
+        driver.cartesian_measured,
+        driver.x_measured,
+        driver.y_measured,
+        driver.z_measured,
+        driver.field_measured,
+        driver.rho_measured,
+    )
+    return {parameter.unit for parameter in field_parameters}
+
+
+def test_field_units_follow_magnets(current_driver: AMIModel4303D) -> None:
+    # the field values are in the field units of the magnets, which can be
+    # tesla or kilogauss
+    assert _field_units(current_driver) == {"T"}
+    # the angles are not affected
+    assert current_driver.phi.unit == "deg"
+    assert current_driver.theta_measured.unit == "deg"
+
+
+def test_cannot_change_field_units_of_magnet_in_3d_driver(
+    current_driver: AMIModel4303D,
+    magnet_axes_instances: tuple[AMIModel430, AMIModel430, AMIModel430],
+    mocker: MockerFixture,
+) -> None:
+    # the set point and field limit of the 3D driver are in the field units of
+    # the magnets, so changing them would silently change their meaning
+    mag_x, _, _ = magnet_axes_instances
+    current_driver.cartesian((0.1, 0.2, 0.3))
+    write = mocker.spy(mag_x, "write")
+
+    with pytest.raises(RuntimeError, match="Cannot change the field units of x"):
+        mag_x.field_units("kilogauss")
+
+    write.assert_not_called()
+    assert mag_x.field.unit == "T"
+    assert _field_units(current_driver) == {"T"}
+    assert np.allclose(current_driver.cartesian(), [0.1, 0.2, 0.3])
+
+    # setting the units that are already used is fine
+    mag_x.field_units("tesla")
+
+
+def test_mixed_field_units_warn(
+    magnet_axes_instances: tuple[AMIModel430, AMIModel430, AMIModel430],
+    caplog: LogCaptureFixture,
+) -> None:
+    mag_x, _, _ = magnet_axes_instances
+    mag_x.field_units("kilogauss")
+
+    with caplog.at_level(logging.WARNING):
+        driver = AMIModel4303D("AMI430_3D", *magnet_axes_instances, field_limit)
+    try:
+        assert _field_units(driver) == {""}
+        assert (
+            "The magnets use different field units (x: kG, y: T, z: T)" in caplog.text
+        )
+    finally:
+        driver.close()
+
+
+def test_field_units_at_init_follow_magnets(
+    magnet_axes_instances: tuple[AMIModel430, AMIModel430, AMIModel430],
+) -> None:
+    for magnet in magnet_axes_instances:
+        magnet.field_units("kilogauss")
+
+    driver = AMIModel4303D("AMI430_3D", *magnet_axes_instances, field_limit)
+    try:
+        assert _field_units(driver) == {"kG"}
+    finally:
+        driver.close()
+
+
+def test_magnets_work_after_3d_driver_is_closed(
+    magnet_axes_instances: tuple[AMIModel430, AMIModel430, AMIModel430],
+) -> None:
+    mag_x, _, _ = magnet_axes_instances
+    driver = AMIModel4303D("AMI430_3D", *magnet_axes_instances, field_limit)
+    assert mag_x._parent_instrument is driver
+
+    driver.close()
+
+    # the magnets no longer delegate to the closed 3D driver
+    assert mag_x._parent_instrument is None
+    mag_x.field_units("kilogauss")
+    assert mag_x.field.unit == "kG"
+    mag_x.set_field(0.1)
+    assert mag_x.field() == pytest.approx(0.1)
+    mag_x.zero()
+
+
 def get_ramp_down_order(messages: list[str]) -> list[str]:
     order = []
 
@@ -702,7 +867,7 @@ def test_field_limit_exception(current_driver: AMIModel4303D) -> None:
     set_points = zip(*(i.flatten() for i in np.meshgrid(x, y, z)))
 
     for set_point in set_points:
-        should_not_raise = any([is_safe(*set_point) for is_safe in field_limit])
+        should_not_raise = any(is_safe(*set_point) for is_safe in field_limit)
 
         if should_not_raise:
             current_driver.cartesian(set_point)
@@ -712,7 +877,7 @@ def test_field_limit_exception(current_driver: AMIModel4303D) -> None:
 
             assert "field would exceed limit" in excinfo.value.args[0]
             vals_and_setpoints = zip(current_driver.cartesian(), set_point)
-            belief = not (all([val == sp for val, sp in vals_and_setpoints]))
+            belief = not (all(val == sp for val, sp in vals_and_setpoints))
             assert belief
 
 
@@ -796,7 +961,8 @@ def test_simultaneous_ramp_mode_does_not_reset_individual_axis_ramp_rates_if_non
     ami3d._instrument_y.ramp_rate(0.10)
     ami3d._instrument_z.ramp_rate(0.11)
 
-    ami3d.vector_ramp_rate(0.05)
+    vector_ramp_rate = 0.05
+    ami3d.vector_ramp_rate(vector_ramp_rate)
 
     with caplog.at_level(logging.DEBUG, logger=LOG_NAME):
         # Initiate the simultaneous ramp
@@ -812,7 +978,7 @@ def test_simultaneous_ramp_mode_does_not_reset_individual_axis_ramp_rates_if_non
         # set by the simultaneous ramp based on the vector_ramp_rate and the
         # setpoint magnetic field
         expected_ramp_rate = pytest.approx(
-            0.5 / np.linalg.norm(ami3d.cartesian(), ord=2) * ami3d.vector_ramp_rate()
+            0.5 / np.linalg.norm(ami3d.cartesian(), ord=2) * vector_ramp_rate
         )
         assert ami3d._instrument_x.ramp_rate() == expected_ramp_rate
         assert ami3d._instrument_y.ramp_rate() == expected_ramp_rate
@@ -1050,9 +1216,9 @@ def test_blocking_ramp_parameter(
         assert len([mssg for mssg in messages if "blocking" in mssg]) == 0
 
 
-def test_current_and_field_params_interlink_at_init(ami430: AMIModel430) -> None:
+def _check_current_and_field_params_interlink_at_init(ami430: AMIModel430) -> None:
     """
-    Test that the values of the ``coil_constant``-dependent parameters
+    Check that the values of the ``coil_constant``-dependent parameters
     are correctly proportional to each other at the initialization of the
     instrument driver.
     """
@@ -1067,11 +1233,18 @@ def test_current_and_field_params_interlink_at_init(ami430: AMIModel430) -> None
     np.testing.assert_almost_equal(field_limit, current_limit * coil_constant)
 
 
-def test_current_and_field_params_interlink__change_current_ramp_limit(
-    ami430: AMIModel430, factor: float = 0.9
-) -> None:
+def test_current_and_field_params_interlink_at_init(ami430: AMIModel430) -> None:
     """
-    Test that after changing ``current_ramp_limit``, the values of the
+    Test that the values of the ``coil_constant``-dependent parameters
+    are correctly proportional to each other at the initialization of the
+    instrument driver.
+    """
+    _check_current_and_field_params_interlink_at_init(ami430)
+
+
+def _check_change_current_ramp_limit(ami430: AMIModel430, factor: float) -> None:
+    """
+    Check that after changing ``current_ramp_limit``, the values of the
     ``field_*`` parameters change proportionally, ``coil__constant`` remains
     the same. At the end just ensure that the values of the
     ``coil_constant``-dependent parameters are correctly proportional to each
@@ -1109,11 +1282,22 @@ def test_current_and_field_params_interlink__change_current_ramp_limit(
     np.testing.assert_almost_equal(field_limit, current_limit * coil_constant)
 
 
-def test_current_and_field_params_interlink__change_field_ramp_limit(
-    ami430: AMIModel430, factor: float = 0.9
+def test_current_and_field_params_interlink__change_current_ramp_limit(
+    ami430: AMIModel430,
 ) -> None:
     """
-    Test that after changing ``field_ramp_limit``, the values of the
+    Test that after changing ``current_ramp_limit``, the values of the
+    ``field_*`` parameters change proportionally, ``coil__constant`` remains
+    the same. At the end just ensure that the values of the
+    ``coil_constant``-dependent parameters are correctly proportional to each
+    other.
+    """
+    _check_change_current_ramp_limit(ami430, factor=0.9)
+
+
+def _check_change_field_ramp_limit(ami430: AMIModel430, factor: float) -> None:
+    """
+    Check that after changing ``field_ramp_limit``, the values of the
     ``current_*`` parameters change proportionally, ``coil__constant`` remains
     the same. At the end just ensure that the values of the
     ``coil_constant``-dependent parameters are correctly proportional to each
@@ -1151,11 +1335,22 @@ def test_current_and_field_params_interlink__change_field_ramp_limit(
     np.testing.assert_almost_equal(field_limit, current_limit * coil_constant)
 
 
-def test_current_and_field_params_interlink__change_coil_constant(
-    ami430: AMIModel430, factor: float = 3
+def test_current_and_field_params_interlink__change_field_ramp_limit(
+    ami430: AMIModel430,
 ) -> None:
     """
-    Test that after changing ``change_coil_constant``, the values of the
+    Test that after changing ``field_ramp_limit``, the values of the
+    ``current_*`` parameters change proportionally, ``coil__constant`` remains
+    the same. At the end just ensure that the values of the
+    ``coil_constant``-dependent parameters are correctly proportional to each
+    other.
+    """
+    _check_change_field_ramp_limit(ami430, factor=0.9)
+
+
+def _check_change_coil_constant(ami430: AMIModel430, factor: float) -> None:
+    """
+    Check that after changing ``change_coil_constant``, the values of the
     ``current_*`` parameters remain the same while the values of the
     ``field_*`` parameters change proportionally. At the end just ensure that
     the values of the ``coil_constant``-dependent parameters are correctly
@@ -1194,11 +1389,24 @@ def test_current_and_field_params_interlink__change_coil_constant(
     np.testing.assert_almost_equal(field_limit, current_limit * coil_constant)
 
 
+def test_current_and_field_params_interlink__change_coil_constant(
+    ami430: AMIModel430,
+) -> None:
+    """
+    Test that after changing ``change_coil_constant``, the values of the
+    ``current_*`` parameters remain the same while the values of the
+    ``field_*`` parameters change proportionally. At the end just ensure that
+    the values of the ``coil_constant``-dependent parameters are correctly
+    proportional to each other.
+    """
+    _check_change_coil_constant(ami430, factor=3)
+
+
 def test_current_and_field_params_interlink__permutations_of_tests(
     ami430: AMIModel430,
 ) -> None:
     """
-    As per one of the user's request, the
+    As per one of the user's request, the checks behind the
     test_current_and_field_params_interlink__* tests are executed here with
     arbitrary 'factor's and with all permutations. This test ensures the
     robustness of the driver even more.
@@ -1211,67 +1419,31 @@ def test_current_and_field_params_interlink__permutations_of_tests(
         # may show up but is not relevant to this test
         warnings.simplefilter("ignore", category=AMI430Warning)
 
-        test_current_and_field_params_interlink_at_init(ami430)
+        _check_current_and_field_params_interlink_at_init(ami430)
 
-        test_current_and_field_params_interlink__change_coil_constant(
-            ami430, factor=1.2
-        )
-        test_current_and_field_params_interlink__change_field_ramp_limit(
-            ami430, factor=1.0023
-        )
-        test_current_and_field_params_interlink__change_current_ramp_limit(
-            ami430, factor=0.98
-        )
+        _check_change_coil_constant(ami430, factor=1.2)
+        _check_change_field_ramp_limit(ami430, factor=1.0023)
+        _check_change_current_ramp_limit(ami430, factor=0.98)
 
-        test_current_and_field_params_interlink__change_coil_constant(
-            ami430, factor=1.53
-        )
-        test_current_and_field_params_interlink__change_current_ramp_limit(
-            ami430, factor=2.0
-        )
-        test_current_and_field_params_interlink__change_field_ramp_limit(
-            ami430, factor=0.633
-        )
+        _check_change_coil_constant(ami430, factor=1.53)
+        _check_change_current_ramp_limit(ami430, factor=2.0)
+        _check_change_field_ramp_limit(ami430, factor=0.633)
 
-        test_current_and_field_params_interlink__change_field_ramp_limit(
-            ami430, factor=1.753
-        )
-        test_current_and_field_params_interlink__change_coil_constant(
-            ami430, factor=0.876
-        )
-        test_current_and_field_params_interlink__change_current_ramp_limit(
-            ami430, factor=4.6
-        )
+        _check_change_field_ramp_limit(ami430, factor=1.753)
+        _check_change_coil_constant(ami430, factor=0.876)
+        _check_change_current_ramp_limit(ami430, factor=4.6)
 
-        test_current_and_field_params_interlink__change_coil_constant(
-            ami430, factor=1.87
-        )
-        test_current_and_field_params_interlink__change_current_ramp_limit(
-            ami430, factor=2.11
-        )
-        test_current_and_field_params_interlink__change_field_ramp_limit(
-            ami430, factor=1.0020
-        )
+        _check_change_coil_constant(ami430, factor=1.87)
+        _check_change_current_ramp_limit(ami430, factor=2.11)
+        _check_change_field_ramp_limit(ami430, factor=1.0020)
 
-        test_current_and_field_params_interlink__change_field_ramp_limit(
-            ami430, factor=0.42
-        )
-        test_current_and_field_params_interlink__change_current_ramp_limit(
-            ami430, factor=3.1415
-        )
-        test_current_and_field_params_interlink__change_coil_constant(
-            ami430, factor=1.544
-        )
+        _check_change_field_ramp_limit(ami430, factor=0.42)
+        _check_change_current_ramp_limit(ami430, factor=3.1415)
+        _check_change_coil_constant(ami430, factor=1.544)
 
-        test_current_and_field_params_interlink__change_coil_constant(
-            ami430, factor=0.12
-        )
-        test_current_and_field_params_interlink__change_field_ramp_limit(
-            ami430, factor=0.4422
-        )
-        test_current_and_field_params_interlink__change_current_ramp_limit(
-            ami430, factor=0.00111
-        )
+        _check_change_coil_constant(ami430, factor=0.12)
+        _check_change_field_ramp_limit(ami430, factor=0.4422)
+        _check_change_current_ramp_limit(ami430, factor=0.00111)
 
 
 class PDict(TypedDict):
@@ -1445,7 +1617,7 @@ def test_switch_heater_enabled(ami430: AMIModel430, caplog: LogCaptureFixture) -
     # make sure that getting snapshot with heater disabled works without warning
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger=ami430.log.name):
-        snap = ami430.snapshot(update=True)
+        snap = ami430.snapshot(update="All")
     assert len(caplog.records) == 0
 
     # When heater is disabled, heater-specific parameters should not be updated
@@ -1463,7 +1635,7 @@ def test_switch_heater_enabled(ami430: AMIModel430, caplog: LogCaptureFixture) -
 
     # When heater is enabled, snapshot should update all parameters
     ami430.switch_heater.enabled(True)
-    snap_enabled = ami430.snapshot(update=True)
+    snap_enabled = ami430.snapshot(update="All")
     heater_snap_enabled = snap_enabled["submodules"]["switch_heater"]["parameters"]
     for param_name in (
         "state",
@@ -1903,13 +2075,20 @@ def test_calculate_vector_ramp_rate_from_duration() -> None:
     assert np.isclose(rate, 0.5)  # distance=5.0, 5.0/10.0 = 0.5
 
 
-def test_raise_if_not_same_field_units(current_driver: AMIModel4303D) -> None:
+def test_raise_if_not_same_field_units(
+    magnet_axes_instances: tuple[AMIModel430, AMIModel430, AMIModel430],
+) -> None:
     """Test that mismatched field_units raises ValueError."""
-    current_driver._instrument_x.field_units("kilogauss")
-    with pytest.raises(ValueError, match="field_units"):
-        current_driver._raise_if_not_same_field_and_ramp_rate_units()
-    # Clean up
-    current_driver._instrument_x.field_units("tesla")
+    # the field units cannot change while the magnets are part of a 3D
+    # driver, so set up the mismatch first
+    mag_x, _, _ = magnet_axes_instances
+    mag_x.field_units("kilogauss")
+    driver = AMIModel4303D("AMI430_3D", *magnet_axes_instances, field_limit)
+    try:
+        with pytest.raises(ValueError, match="field_units"):
+            driver._raise_if_not_same_field_and_ramp_rate_units()
+    finally:
+        driver.close()
 
 
 def test_raise_if_not_same_ramp_rate_units(current_driver: AMIModel4303D) -> None:

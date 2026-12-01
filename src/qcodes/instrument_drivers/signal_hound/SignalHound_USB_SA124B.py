@@ -1,8 +1,7 @@
 import ctypes as ct
-import logging
 from enum import IntEnum
 from time import sleep
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 import numpy.typing as npt
@@ -13,8 +12,6 @@ from qcodes.parameters import ArrayParameter, Parameter, ParameterWithSetpoints
 
 if TYPE_CHECKING:
     from typing import Unpack
-
-log = logging.getLogger(__name__)
 
 
 class TraceParameter(Parameter):
@@ -32,7 +29,7 @@ class TraceParameter(Parameter):
 
     def set_raw(self, value: Any) -> None:
         if not isinstance(self.instrument, SignalHoundUSBSA124B):
-            raise RuntimeError(
+            raise RuntimeError(  # noqa: TRY004
                 "TraceParameter only works with 'SignalHound_USB_SA124B'"
             )
         self.instrument._parameters_synced = False
@@ -67,7 +64,7 @@ class ScaleParameter(TraceParameter):
 
     def set_raw(self, value: str) -> None:
         if not isinstance(self.instrument, SignalHoundUSBSA124B):
-            raise RuntimeError(
+            raise RuntimeError(  # noqa: TRY004
                 "ScaleParameter only works with 'SignalHound_USB_SA124B'"
             )
         if value in ("log-scale", "log-full-scale"):
@@ -92,7 +89,7 @@ class SweepTraceParameter(TraceParameter):
 
     def set_raw(self, value: Any) -> None:
         if not isinstance(self.instrument, SignalHoundUSBSA124B):
-            raise RuntimeError(
+            raise RuntimeError(  # noqa: TRY004
                 "SweepTraceParameter only works with 'SignalHound_USB_SA124B'"
             )
         self.instrument._trace_updated = False
@@ -151,7 +148,7 @@ class FrequencySweep(ArrayParameter):
 
         """
         if not isinstance(self.instrument, SignalHoundUSBSA124B):
-            raise RuntimeError(
+            raise RuntimeError(  # noqa: TRY004
                 "'FrequencySweep' is only implemented for 'SignalHound_USB_SA124B'"
             )
         end_freq = start_freq + stepsize * (sweep_len - 1)
@@ -164,7 +161,7 @@ class FrequencySweep(ArrayParameter):
         if self.instrument is None:
             raise RuntimeError("No instrument is attached to 'FrequencySweep'")
         if not isinstance(self.instrument, SignalHoundUSBSA124B):
-            raise RuntimeError(
+            raise RuntimeError(  # noqa: TRY004
                 "'FrequencySweep' is only implemented for 'SignalHound_USB_SA124B'"
             )
         if not self.instrument._trace_updated:
@@ -207,7 +204,7 @@ class SignalHoundUSBSA124B(Instrument):
         super().__init__(name, **kwargs)
         self._parameters_synced = False
         self._trace_updated = False
-        log.info("Initializing instrument SignalHound USB 124B")
+        self.log.info("Initializing instrument SignalHound USB 124B")
         self.dll = ct.CDLL(dll_path or self.dll_path)
 
         self._set_ctypes_argtypes()
@@ -246,7 +243,7 @@ class SignalHoundUSBSA124B(Instrument):
 
         This is the set span, the actual span may be subject to round off compared to this value
         """
-        self.npts: Parameter = self.add_parameter(
+        self.npts: Parameter[int, Self] = self.add_parameter(
             "npts",
             label="Number of Points",
             get_cmd=self._get_npts,
@@ -254,7 +251,7 @@ class SignalHoundUSBSA124B(Instrument):
             docstring="Number of points in frequency sweep.",
         )
         """Number of points in frequency sweep."""
-        self.avg: Parameter = self.add_parameter(
+        self.avg: Parameter[int, Self] = self.add_parameter(
             "avg",
             label="Averages",
             initial_value=1,
@@ -301,11 +298,11 @@ class SignalHoundUSBSA124B(Instrument):
         Note that Signal Hound does not support disabling external ref.
         To disable close the connection and restart.
         """
-        self.device_type: Parameter = self.add_parameter(
+        self.device_type: Parameter[str, Self] = self.add_parameter(
             "device_type", set_cmd=False, get_cmd=self._get_device_type
         )
         """Parameter device_type"""
-        self.device_mode: Parameter = self.add_parameter(
+        self.device_mode: Parameter[str, Self] = self.add_parameter(
             "device_mode",
             get_cmd=lambda: "sweeping",
             set_cmd=False,
@@ -319,7 +316,7 @@ class SignalHoundUSBSA124B(Instrument):
 
         It is therefor not possible to set this parameter to anything else
         """
-        self.acquisition_mode: Parameter = self.add_parameter(
+        self.acquisition_mode: Parameter[str, Self] = self.add_parameter(
             "acquisition_mode",
             get_cmd=lambda: "average",
             set_cmd=False,
@@ -383,7 +380,7 @@ class SignalHoundUSBSA124B(Instrument):
             vals=vals.Bool(),
         )
         """Apply software filter to remove undersampling mirroring"""
-        self.sleep_time: Parameter = self.add_parameter(
+        self.sleep_time: Parameter[float, Self] = self.add_parameter(
             "sleep_time",
             label="Sleep time",
             unit="s",
@@ -405,7 +402,7 @@ class SignalHoundUSBSA124B(Instrument):
             parameter_class=FrequencySweep,
         )
         """Parameter trace"""
-        self.power: Parameter = self.add_parameter(
+        self.power: Parameter[float, Self] = self.add_parameter(
             "power",
             label="Power",
             unit="dBm",
@@ -537,7 +534,7 @@ class SignalHoundUSBSA124B(Instrument):
         # 1. CenterSpan Configuration
         center = ct.c_double(self.frequency())
         span = ct.c_double(self.span())
-        log.info("Setting device CenterSpan configuration.")
+        self.log.info("Setting device CenterSpan configuration.")
 
         err = self.dll.saConfigCenterSpan(self.deviceHandle, center, span)
         self.check_for_error(err, "saConfigCenterSpan")
@@ -560,19 +557,19 @@ class SignalHoundUSBSA124B(Instrument):
         self.check_for_error(err, "saConfigAcquisition")
 
         # 3. Reference Level configuration
-        log.info("Setting device reference level configuration.")
+        self.log.info("Setting device reference level configuration.")
         err = self.dll.saConfigLevel(self.deviceHandle, ct.c_double(self.ref_lvl()))
         self.check_for_error(err, "saConfigLevel")
 
         # 4. External Reference configuration
         if self.external_reference():
             external = self.hf.sa_REF_EXTERNAL_IN
-            log.info("Setting reference frequency from external source.")
+            self.log.info("Setting reference frequency from external source.")
             err = self.dll.saSetTimebase(self.deviceHandle, external)
             self.check_for_error(err, "saSetTimebase")
 
         reject_var = ct.c_bool(self.reject_image())
-        log.info("Setting device Sweeping configuration.")
+        self.log.info("Setting device Sweeping configuration.")
         err = self.dll.saConfigSweepCoupling(
             self.deviceHandle,
             ct.c_double(self.rbw()),
@@ -624,38 +621,43 @@ class SignalHoundUSBSA124B(Instrument):
         """
         Opens connection to the instrument
         """
-        log.info("Opening Device")
-        self.deviceHandle = ct.c_int(0)
-        deviceHandlePnt = ct.pointer(self.deviceHandle)
-        err = self.dll.saOpenDevice(deviceHandlePnt)
+        self.log.info("Opening Device")
+        device_handle = ct.c_int(0)
+        err = self.dll.saOpenDevice(ct.pointer(device_handle))
         self.check_for_error(err, "saOpenDevice")
+        # Only assign the handle once the device has been opened successfully,
+        # so that close does not try to close a device that is not open.
+        self.deviceHandle = device_handle
         self.device_type()
 
     def close(self) -> None:
         """
         Close connection to the instrument.
         """
-        log.info(f"Closing Device with handle num: {self.deviceHandle.value}")
+        # The instrument may already have been closed, or its initialization may
+        # have failed before opening the device.
+        if getattr(self, "deviceHandle", None) is not None:
+            self.log.info(f"Closing Device with handle num: {self.deviceHandle.value}")
 
-        try:
-            self.abort()
-            log.info("Running acquistion aborted.")
-        except Exception as e:
-            # it's ok to catch any exception here
-            # as we are tearing down the instrument we might
-            # as well try to continue
-            log.warning(f"Could not abort acquisition: {e}")
+            try:
+                self.abort()
+                self.log.info("Running acquisition aborted.")
+            except Exception:
+                # `check_for_error` raises OSError if the dll reports a failure and
+                # `saStatus` raises ValueError for an unknown status code. As we are
+                # tearing down the instrument we might as well try to continue also on unknown errors.
+                self.log.exception("Could not abort acquisition")
 
-        err = self.dll.saCloseDevice(self.deviceHandle)
-        self.check_for_error(err, "saCloseDevice")
-        log.info(f"Closed Device with handle num: {self.deviceHandle.value}")
+            err = self.dll.saCloseDevice(self.deviceHandle)
+            self.check_for_error(err, "saCloseDevice")
+            self.log.info(f"Closed Device with handle num: {self.deviceHandle.value}")
         super().close()
 
     def abort(self) -> None:
         """
         Abort any running acquisition.
         """
-        log.info("Stopping acquisition")
+        self.log.info("Stopping acquisition")
 
         err = self.dll.saAbort(self.deviceHandle)
         extrainfo: str | None = None
@@ -672,7 +674,7 @@ class SignalHoundUSBSA124B(Instrument):
         Like close but performs a hardware reset before closing the
         connection.
         """
-        log.warning("Performing hardware-reset of device!")
+        self.log.warning("Performing hardware-reset of device!")
 
         err = self.dll.saPreset(self.deviceHandle)
         self.check_for_error(err, "saPreset")
@@ -682,7 +684,7 @@ class SignalHoundUSBSA124B(Instrument):
         """
         Returns the model string of the Spectrum Analyzer.
         """
-        log.info("Querying device for model information")
+        self.log.info("Querying device for model information")
 
         devType = ct.c_int32(0)
         devTypePnt = ct.pointer(devType)
@@ -784,8 +786,9 @@ class SignalHoundUSBSA124B(Instrument):
         sleep(2 * self.sleep_time.get())
         return max_power
 
-    @staticmethod
-    def check_for_error(err: int, source: str, extrainfo: str | None = None) -> None:
+    def check_for_error(
+        self, err: int, source: str, extrainfo: str | None = None
+    ) -> None:
         if err != saStatus.saNoError:
             err_str = saStatus(err).name
             if err > 0:
@@ -795,7 +798,7 @@ class SignalHoundUSBSA124B(Instrument):
                 )
                 if extrainfo is not None:
                     msg = msg + f"\n Extra info: {extrainfo}"
-                log.warning(msg)
+                self.log.warning(msg)
             else:
                 msg = (
                     f"During call of {source} the following Error: {err_str} was raised"
@@ -807,7 +810,7 @@ class SignalHoundUSBSA124B(Instrument):
             msg = f"Call to {source} was successful"
             if extrainfo is not None:
                 msg = msg + f"\n Extra info: {extrainfo}"
-            log.info(msg)
+            self.log.info(msg)
 
     def get_idn(self) -> dict[str, str | None]:
         output: dict[str, str | None] = {}

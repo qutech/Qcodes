@@ -5,7 +5,8 @@ import gc
 import os
 import sys
 import threading
-from typing import TYPE_CHECKING
+import weakref
+from typing import TYPE_CHECKING, Any
 
 import matplotlib
 import pytest
@@ -13,9 +14,10 @@ from hypothesis import settings
 
 import qcodes as qc
 from qcodes.configuration import Config
-from qcodes.dataset import initialise_database, new_data_set
+from qcodes.dataset import get_open_connections, initialise_database, new_data_set
 from qcodes.dataset.descriptions.dependencies import InterDependencies_
 from qcodes.dataset.experiment_container import Experiment, new_experiment
+from qcodes.dataset.sqlite.connection import AtomicConnection
 from qcodes.instrument import Instrument
 from qcodes.monitor.monitor import Monitor
 from qcodes.parameters import ParamSpecBase
@@ -38,7 +40,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
-    ALL = set("darwin linux win32".split())
+    ALL = {"darwin", "linux", "win32"}
     supported_platforms = ALL.intersection(mark.name for mark in item.iter_markers())
     if supported_platforms and sys.platform not in supported_platforms:
         pytest.skip(f"cannot run on platform {sys.platform}")
@@ -52,6 +54,31 @@ def matplotlib_set_backend() -> None:
     """
 
     matplotlib.use("agg")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def disable_sqlite_disk_sync() -> Generator[None, None, None]:
+    """
+    Open every QCoDeS database connection with ``PRAGMA synchronous=OFF``.
+
+    By default SQLite flushes the database to disk on every commit, which
+    protects against data loss on OS crashes or power failures. Test databases
+    are thrown away after the test, so these flushes only cost time. This is
+    especially slow on Windows, and less so where the temporary directory
+    is a RAM disk (e.g. ``/tmp`` on many Linux systems). Turning this off
+    does not change what other connections or processes can read.
+    """
+    original_init = AtomicConnection.__init__
+
+    def init_without_disk_sync(
+        self: AtomicConnection, *args: Any, **kwargs: Any
+    ) -> None:
+        original_init(self, *args, **kwargs)
+        self.execute("PRAGMA synchronous=OFF")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(AtomicConnection, "__init__", init_without_disk_sync)
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -127,26 +154,46 @@ def reset_state_on_exit() -> Generator[None, None, None]:
         Station.default = None
 
 
+@pytest.fixture(scope="function", name="automatic_gc_disabled")
+def _automatic_gc_disabled() -> Generator[None, None, None]:
+    """Disable automatic garbage collection so that only the test triggers it."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def close_db_connections() -> Generator[None, None, None]:
+    """
+    Close any database connections left open by a test, so that they do not
+    leak into other tests or keep the database files locked. Preserve connections
+    opened by broader-scoped fixtures and those owned by other threads.
+    """
+    existing_connections = weakref.WeakSet(get_open_connections())
+    thread_id = threading.get_ident()
+    try:
+        yield
+    finally:
+        for conn in get_open_connections():
+            if conn not in existing_connections and conn.owner_thread_id == thread_id:
+                conn.close()
+
+
 @pytest.fixture(scope="function", name="empty_temp_db")
-def _make_empty_temp_db(tmp_path: Path) -> Generator[None, None, None]:
+def _make_empty_temp_db(tmp_path: Path) -> None:
     global n_experiments
     n_experiments = 0
     # create a temp database for testing
-    try:
-        qc.config["core"]["db_location"] = str(tmp_path / "temp.db")
-        if os.environ.get("QCODES_SQL_DEBUG"):
-            qc.config["core"]["db_debug"] = True
-        else:
-            qc.config["core"]["db_debug"] = False
-        initialise_database()
-        yield
-    finally:
-        # there is a very real chance that the tests will leave open
-        # connections to the database. These will have gone out of scope at
-        # this stage but a gc collection may not have run. The gc
-        # collection ensures that all connections belonging to now out of
-        # scope objects will be closed
-        gc.collect()
+    qc.config["core"]["db_location"] = str(tmp_path / "temp.db")
+    if os.environ.get("QCODES_SQL_DEBUG"):
+        qc.config["core"]["db_debug"] = True
+    else:
+        qc.config["core"]["db_debug"] = False
+    initialise_database()
 
 
 # note that you cannot use mark.usefixtures in a fixture

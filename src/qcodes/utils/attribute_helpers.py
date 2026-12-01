@@ -94,7 +94,7 @@ class DelegateAttributes:
         for name in self.delegate_attr_dicts:
             d = getattr(self, name, None)
             if d is not None:
-                names += [k for k in d.keys() if k not in self.omit_delegate_attrs]
+                names += [k for k in d if k not in self.omit_delegate_attrs]
 
         for name in self.delegate_attr_objects:
             obj = getattr(self, name, None)
@@ -114,14 +114,16 @@ def strip_attrs(obj: object, whitelist: "Sequence[str]" = ()) -> None:
         whitelist: List of names that are not stripped from the object.
 
     """
+    # this is called during teardown/deletion so it must never raise and
+    # must not log: the logging machinery may already be torn down.
     try:
-        lst = set(list(obj.__dict__.keys())) - set(whitelist)
+        lst = set(obj.__dict__.keys()) - set(whitelist)
         for key in lst:
             try:
                 del obj.__dict__[key]
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
 

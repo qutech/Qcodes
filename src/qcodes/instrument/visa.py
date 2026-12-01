@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import warnings
 from importlib.resources import as_file, files
 from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict
@@ -11,7 +10,7 @@ from weakref import finalize
 import pyvisa
 import pyvisa.constants as vi_const
 import pyvisa.resources
-from pyvisa.errors import InvalidSession
+from pyvisa.errors import InvalidSession, VisaIOError
 
 import qcodes.validators as vals
 from qcodes.logger import get_instrument_logger
@@ -24,26 +23,35 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from typing import NotRequired, Unpack
 
+    from qcodes.metadatable import SnapshotUpdate
     from qcodes.parameters.parameter import Parameter
 
-VISA_LOGGER = ".".join((InstrumentBase.__module__, "com", "visa"))
+VISA_LOGGER = f"{InstrumentBase.__module__}.com.visa"
 
-log = logging.getLogger(__name__)
+# The messages of these VISA errors describe the failure but not its usual
+# cause, which is in the setup of the PC rather than in the instrument.
+_VISA_CONNECT_ERROR_HINTS: dict[int, str] = {
+    vi_const.StatusCode.error_interface_number_not_configured: (
+        "the interface (e.g. the GPIB board) in the address is not configured "
+        "in VISA on this PC. Check that the interface exists in NI MAX or "
+        "Keysight Connection Expert, and that the address uses its number."
+    ),
+    vi_const.StatusCode.error_resource_not_found: (
+        "VISA found no instrument at this address. Check the address, and that "
+        "the instrument is switched on and connected to this PC."
+    ),
+}
 
 
-def _close_visa_handle(
-    handle: pyvisa.resources.MessageBasedResource, name: str
-) -> None:
+def _close_visa_handle(handle: pyvisa.resources.MessageBasedResource) -> None:
+    # This runs inside the garbage collector, i.e. at an arbitrary point in
+    # time and on any thread, possibly in the middle of other logging, so it
+    # must not log. It may also run at interpreter exit, when logging may
+    # already have been shut down.
     try:
         if (
             handle.session is not None
         ):  # pyvisa sets the session of a handle to None when it is closed
-            log.info(
-                "Closing VISA handle to %s as there are no non weak "
-                "references to the instrument.",
-                name,
-            )
-
             handle.close()
     except InvalidSession:
         # the resource is already closed
@@ -151,7 +159,7 @@ class VisaInstrument(Instrument):
         self,
         name: str,
         address: str | None = None,
-        timeout: float | None | Literal["Unset"] = "Unset",
+        timeout: float | Literal["Unset"] | None = "Unset",
         terminator: str | Literal["Unset"] | None = "Unset",  # noqa: PYI051
         # while unset is redundant here we add it to communicate to the user that unset has special meaning
         device_clear: bool = True,
@@ -166,7 +174,9 @@ class VisaInstrument(Instrument):
             timeout = self.default_timeout
 
         super().__init__(name, **kwargs)
-        self.visa_log = get_instrument_logger(self, VISA_LOGGER)
+        self.visa_log = get_instrument_logger(
+            self, self._logger_name(VISA_LOGGER, "com", "visa")
+        )
 
         self.timeout: Parameter[float | None, Self] = self.add_parameter(
             "timeout",
@@ -210,7 +220,7 @@ class VisaInstrument(Instrument):
                 visa_handle = self._connect_and_handle_error(address, visalib)
         else:
             visa_handle = self._connect_and_handle_error(address, visalib)
-        finalize(self, _close_visa_handle, visa_handle, str(self.name))
+        finalize(self, _close_visa_handle, visa_handle)
 
         self._visa_handle: pyvisa.resources.MessageBasedResource = visa_handle
 
@@ -267,10 +277,14 @@ class VisaInstrument(Instrument):
     ) -> pyvisa.resources.MessageBasedResource:
         try:
             visa_handle = self._open_resource(address, visalib)
-        except Exception as e:
+        except Exception as error:
+            # the instrument is closed when its initialization fails
             self.visa_log.exception(f"Could not connect at {address}")
-            self.close()
-            raise e
+            if isinstance(error, VisaIOError):
+                hint = _VISA_CONNECT_ERROR_HINTS.get(error.error_code)
+                if hint is not None:
+                    error.add_note(f"Could not connect to {address}: {hint}")
+            raise
         return visa_handle
 
     def _open_resource(
@@ -450,7 +464,7 @@ class VisaInstrument(Instrument):
 
     def snapshot_base(
         self,
-        update: bool | None = True,
+        update: bool | SnapshotUpdate | None = "Only_invalid",
         params_to_skip_update: Sequence[str] | None = None,
     ) -> dict[Any, Any]:
         """
@@ -459,13 +473,13 @@ class VisaInstrument(Instrument):
         supports).
 
         Args:
-            update: If True, update the state by querying the
-                instrument. If None only update if the state is known to be
-                invalid. If False, just use the latest values in memory and
-                never update.
+            update: If ``"All"``, update the state by querying the instrument.
+                If ``"Only_invalid"`` (the default) only update values whose
+                cache is invalid. If ``"Never"``, just use the latest values in
+                memory and never update.
             params_to_skip_update: List of parameter names that will be skipped
-                in update even if update is True. This is useful if you have
-                parameters that are slow to update but can be updated in a
+                in update even if update is ``"All"``. This is useful if you
+                have parameters that are slow to update but can be updated in a
                 different way (as in the qdac). If you want to skip the
                 update of certain parameters in all snapshots, use the
                 ``snapshot_get``  attribute of those parameters instead.

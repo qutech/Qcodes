@@ -32,11 +32,11 @@ class _DelegateMixin:
         self,
         *args: Any,
         station: Station,
-        parameters: None | (Mapping[str, Sequence[str]] | Mapping[str, str]) = None,
-        channels: None | (Mapping[str, Mapping[str, Any]] | Mapping[str, str]) = None,
-        grouped_parameter_names: None | Mapping[str, Sequence[str] | str | None] = None,
-        grouped_parameter_class: None | type[ParameterBase] = GroupedParameter,
-        grouped_parameter_kwargs: None | Mapping[str, Any] = None,
+        parameters: (Mapping[str, Sequence[str]] | Mapping[str, str]) | None = None,
+        channels: (Mapping[str, Mapping[str, Any]] | Mapping[str, str]) | None = None,
+        grouped_parameter_names: Mapping[str, Sequence[str] | str | None] | None = None,
+        grouped_parameter_class: type[ParameterBase] | None = GroupedParameter,
+        grouped_parameter_kwargs: Mapping[str, Any] | None = None,
         initial_values: Mapping[str, Any] | None = None,
         set_initial_values_on_load: bool = False,
         setters: Mapping[str, MutableMapping[str, Any]] | None = None,
@@ -47,9 +47,7 @@ class _DelegateMixin:
         super().__init__(*args, metadata=metadata, **kwargs)
         if parameters is not None:
             if grouped_parameter_names is None:
-                grouped_parameter_names = {
-                    param_name: None for param_name in parameters
-                }
+                grouped_parameter_names = dict.fromkeys(parameters)
             self._create_and_add_parameters(
                 station=station,
                 parameters=parameters,
@@ -143,15 +141,16 @@ class _DelegateMixin:
             elif isinstance(paths, abc.Sequence):
                 path_list = paths
             else:
-                raise ValueError(
-                    "Parameter paths should be either a string or Sequence of strings."
+                raise ValueError(  # noqa: TRY004
+                    "Parameter paths should be either a string or Sequence of \
+                        strings."
                 )
             if isinstance(names, str):
-                name_list: Sequence[str] = [names]
+                name_list: Sequence[str] | None = [names]
             elif isinstance(names, (Sequence, type(None))):
                 name_list = names
             else:
-                raise ValueError(
+                raise TypeError(
                     "Parameter names should be either a string or Sequence of strings."
                 )
 
@@ -201,7 +200,7 @@ class _DelegateMixin:
         paths: Sequence[str],
         names: Sequence[str] | None,
         grouped_parameter_class: type[ParameterBase] | None = GroupedParameter,
-        grouped_parameter_kwargs: None | Mapping[str, Any] = None,
+        grouped_parameter_kwargs: Mapping[str, Any] | None = None,
         setter: MutableMapping[str, Any] | None = None,
         getter: Callable[..., Any] | None = None,
         formatter: Callable[..., Any] | None = None,

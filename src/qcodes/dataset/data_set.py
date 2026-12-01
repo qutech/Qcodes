@@ -6,15 +6,17 @@ import logging
 import tempfile
 import time
 import uuid
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Queue
 from threading import Thread
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy
 import numpy.typing as npt
 from tqdm.auto import trange
+from typing_extensions import deprecated
 
 import qcodes
 from qcodes.dataset.data_set_protocol import (
@@ -27,7 +29,10 @@ from qcodes.dataset.data_set_protocol import (
     ValuesType,
 )
 from qcodes.dataset.descriptions.dependencies import InterDependencies_
-from qcodes.dataset.descriptions.rundescriber import RunDescriber
+from qcodes.dataset.descriptions.rundescriber import (
+    RunDescriber,
+    _freeze_rundescriber,
+)
 from qcodes.dataset.descriptions.versioning.converters import new_to_old, old_to_new
 from qcodes.dataset.descriptions.versioning.v0 import InterDependencies
 from qcodes.dataset.experiment_settings import get_default_experiment_id
@@ -60,8 +65,8 @@ from qcodes.dataset.sqlite.queries import (
     get_guid_from_expid_and_counter,
     get_guid_from_run_id,
     get_metadata_from_run_id,
-    get_parameter_data,
     get_parent_dataset_links,
+    get_raw_data_db_path_for_run,
     get_run_description,
     get_run_timestamp_from_run_id,
     get_runid_from_guid,
@@ -77,14 +82,22 @@ from qcodes.dataset.sqlite.query_helpers import (
     VALUE,
     VALUES,
     insert_many_values,
-    length,
-    one,
     select_one_where,
 )
+from qcodes.dataset.sqlite.snapshot_storage import decode_snapshot
 from qcodes.utils import (
     NumpyJSONEncoder,
+    QCoDeSDeprecationWarning,
 )
 
+from ._raw_data_storage import (
+    connect_to_raw_data_db,
+)
+from ._results_backend import (
+    ResultsBackend,
+    select_results_backend_for_existing_run,
+    select_results_backend_for_new_run,
+)
 from .data_set_cache import DataSetCacheWithDBBackend
 from .data_set_in_memory import DataSetInMem, load_from_file
 from .descriptions.versioning import serialization as serial
@@ -114,6 +127,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+_SET_INTERDEPENDENCIES_OVERRIDE_DEPRECATION = (
+    "The `override` argument of `DataSet.set_interdependencies` is deprecated "
+    "and will be removed in a future release. The interdependencies of a "
+    "dataset can not be changed once it has been started."
+)
+
 
 # TODO: storing parameters in separate table as an extension (dropping
 # the column parameters would be much nicer
@@ -141,22 +160,42 @@ class _BackgroundWriter(Thread):
 
     def run(self) -> None:
         self.conn = connect(self.path)
+        self._raw_data_conns: dict[str, AtomicConnection] = {}
 
         while self.keep_writing:
             item = self.queue.get()
             if item["keys"] == "stop":
                 self.keep_writing = False
                 self.conn.close()
+                for raw_conn in self._raw_data_conns.values():
+                    raw_conn.close()
             elif item["keys"] == "finalize":
                 _WRITERS[self.path].active_datasets.remove(item["values"])
             else:
-                self.write_results(item["keys"], item["values"], item["table_name"])
+                conn = self._get_conn_for_item(item)
+                self.write_results(
+                    conn, item["keys"], item["values"], item["table_name"]
+                )
             self.queue.task_done()
 
+    def _get_conn_for_item(self, item: dict[str, Any]) -> AtomicConnection:
+        results_db_path = item.get("results_db_path")
+        if results_db_path is None:
+            return self.conn
+        if results_db_path not in self._raw_data_conns:
+            self._raw_data_conns[results_db_path] = connect_to_raw_data_db(
+                results_db_path
+            )
+        return self._raw_data_conns[results_db_path]
+
     def write_results(
-        self, keys: Sequence[str], values: Sequence[list[Any]], table_name: str
+        self,
+        conn: AtomicConnection,
+        keys: Sequence[str],
+        values: Sequence[list[Any]],
+        table_name: str,
     ) -> None:
-        insert_many_values(self.conn, table_name, keys, values)
+        insert_many_values(conn, table_name, keys, values)
 
     def shutdown(self) -> None:
         """
@@ -180,6 +219,15 @@ class _WriterStatus:
 
 
 _WRITERS: dict[str, _WriterStatus] = {}
+
+# The SQL function that a subscriber's trigger calls only exists on the
+# DataSet's own connection, so inserts made by the background writer, which
+# uses its own connection, would fail.
+_SUBSCRIBERS_WITH_BACKGROUND_WRITING_ERROR = (
+    "Subscribers are not supported for a DataSet that is written in the "
+    "background. Write the DataSet in the main thread "
+    "(write_in_background=False) to subscribe to it."
+)
 
 
 class DataSet(BaseDataSet):
@@ -267,6 +315,10 @@ class DataSet(BaseDataSet):
 
         self._debug = False
         self.subscribers: dict[str, _Subscriber] = {}
+        #: Subscriptions requested before the dataset was started, and thus
+        #: before the results table exists. They are materialised into real
+        #: subscribers (with their SQL triggers) once the dataset is started.
+        self._pending_subscribers: dict[str, dict[str, Any]] = {}
         self._parent_dataset_links: list[Link]
         #: In memory representation of the data in the dataset.
         self._cache: DataSetCacheWithDBBackend = DataSetCacheWithDBBackend(self)
@@ -284,12 +336,21 @@ class DataSet(BaseDataSet):
             self._rundescriber = run_desc
             self._metadata = get_metadata_from_run_id(self.conn, self.run_id)
             self._started = self.run_timestamp_raw is not None
+            if self._started:
+                self._rundescriber = _freeze_rundescriber(self._rundescriber)
             self._parent_dataset_links = str_to_links(
                 get_parent_dataset_links(self.conn, self.run_id)
             )
             self._export_info = ExportInfo.from_str(
                 self.metadata.get("export_info", "")
             )
+            # Select the results backend from the run's recorded state, so that
+            # e.g. a run whose data lives in a separate SQLite file is detected
+            # automatically here (no matter how the DataSet is constructed).
+            self._results_backend: ResultsBackend = (
+                select_results_backend_for_existing_run(self, self.conn, self.run_id)
+            )
+            self._results_backend.setup_on_load(read_only=read_only)
         else:
             # Actually perform all the side effects needed for the creation
             # of a new dataset. Note that a dataset is created (in the DB)
@@ -298,6 +359,11 @@ class DataSet(BaseDataSet):
             if exp_id is None:
                 exp_id = get_default_experiment_id(self.conn)
             name = name or "dataset"
+            # Select the results backend from config. The backend sets up its
+            # own storage when the run is started (see ``setup_on_start``), not
+            # here - ``create_run`` only records the run metadata, mirroring how
+            # ``DataSetInMem`` records runs.
+            self._results_backend = select_results_backend_for_new_run(self)
             _, run_id, __ = create_run(
                 self.conn,
                 exp_id,
@@ -306,6 +372,7 @@ class DataSet(BaseDataSet):
                 parameters=None,
                 values=values,
                 metadata=metadata,
+                create_run_table=False,
             )
             # this is really the UUID (an ever increasing count in the db)
             self._run_id = run_id
@@ -324,6 +391,10 @@ class DataSet(BaseDataSet):
             self._metadata = get_metadata_from_run_id(self.conn, self.run_id)
             self._parent_dataset_links = []
             self._export_info = ExportInfo({})
+
+            # Let the backend record any bookkeeping for the new run (e.g. the
+            # location of the per-dataset raw data file).
+            self._results_backend.setup_on_new_run()
         assert self.path_to_db is not None
         if _WRITERS.get(self.path_to_db) is None:
             queue: Queue[Any] = Queue()
@@ -344,7 +415,13 @@ class DataSet(BaseDataSet):
         parent_datasets: Sequence[Mapping[Any, Any]] = (),
         write_in_background: bool = False,
     ) -> None:
-        self.add_snapshot(json.dumps(snapshot, cls=NumpyJSONEncoder))
+        """Prepare a run, committing its snapshot before starting observers.
+
+        Startup metadata and the snapshot are written atomically. The snapshot
+        is inserted after the other runs-row updates to avoid repeatedly
+        rewriting a potentially large payload.
+        """
+        snapshot_raw = json.dumps(snapshot, cls=NumpyJSONEncoder)
 
         if interdeps == InterDependencies_():
             raise RuntimeError("No parameters supplied")
@@ -352,11 +429,35 @@ class DataSet(BaseDataSet):
         self.set_interdependencies(interdeps, shapes)
         links = [Link(head=self.guid, **pdict) for pdict in parent_datasets]
         self.parent_dataset_links = links
-        self.mark_started(start_bg_writer=write_in_background)
+        self._perform_start_actions(
+            start_bg_writer=write_in_background, snapshot=snapshot_raw
+        )
 
     @property
     def cache(self) -> DataSetCacheWithDBBackend:
         return self._cache
+
+    @property
+    def _results_conn(self) -> AtomicConnection:
+        """The connection on which this dataset's results table lives.
+
+        Delegates to the results backend: the main database connection by
+        default, or a separate per-dataset connection when the results are
+        stored elsewhere. Collaborators that operate on the results table
+        directly (the cache and subscribers) use this.
+        """
+        return self._results_backend.results_conn
+
+    @property
+    def _results_table_exists(self) -> bool:
+        """Whether the physical results table currently exists.
+
+        With a separate results backend the table is created only once the
+        dataset has been started, so before that (and in the main database in
+        general) no results table exists. Callers that count rows must handle
+        this case.
+        """
+        return self._results_backend.results_table_exists()
 
     @property
     def run_id(self) -> int:
@@ -406,11 +507,9 @@ class DataSet(BaseDataSet):
     @property
     def _snapshot_raw(self) -> str | None:
         """Snapshot of the run as a JSON-formatted string (or None)"""
-        snapshot_raw = select_one_where(
-            self.conn, "runs", "snapshot", "run_id", self.run_id
-        )
-        assert isinstance(snapshot_raw, (str, type(None)))
-        return snapshot_raw
+        stored = select_one_where(self.conn, "runs", "snapshot", "run_id", self.run_id)
+        assert isinstance(stored, (str, bytes, type(None)))
+        return decode_snapshot(stored)
 
     @property
     def snapshot_raw(self) -> str | None:
@@ -419,9 +518,7 @@ class DataSet(BaseDataSet):
 
     @property
     def number_of_results(self) -> int:
-        sql = f'SELECT COUNT(*) FROM "{self.table_name}"'
-        cursor = atomic_transaction(self.conn, sql)
-        return one(cursor, "COUNT(*)")
+        return self._results_backend.number_of_results()
 
     @property
     def counter(self) -> int:
@@ -562,18 +659,65 @@ class DataSet(BaseDataSet):
         self.conn.close()
         self.conn = connect(path_to_db, self._debug)
 
+    @overload
     def set_interdependencies(
         self,
         interdeps: InterDependencies_,
         shapes: Shapes | None = None,
-        override: bool = False,
+    ) -> None: ...
+
+    @overload
+    @deprecated(_SET_INTERDEPENDENCIES_OVERRIDE_DEPRECATION)
+    def set_interdependencies(
+        self,
+        interdeps: InterDependencies_,
+        shapes: Shapes | None = None,
+        *,
+        override: bool,
+    ) -> None: ...
+
+    @overload
+    @deprecated(_SET_INTERDEPENDENCIES_OVERRIDE_DEPRECATION)
+    def set_interdependencies(
+        self,
+        interdeps: InterDependencies_,
+        shapes: Shapes | None,
+        override: bool,
+    ) -> None: ...
+
+    def set_interdependencies(
+        self,
+        interdeps: InterDependencies_,
+        shapes: Shapes | None = None,
+        override: bool | None = None,
     ) -> None:
         """
         Set the interdependencies object (which holds all added
         parameters and their relationships) of this dataset and
         optionally the shapes object that holds information about
         the shape of the data to be measured.
+
+        Args:
+            interdeps: The interdependencies of the parameters of the dataset.
+            shapes: The expected shapes of the data of the parameters.
+            override: Deprecated. Allows replacing the interdependencies of a
+                dataset that has already been started. The interdependencies
+                of a started dataset are fixed. Replacing them only changes
+                this object (and data exported from it) but not the run
+                description stored in the database, so the two can end up
+                inconsistent.
+
+        Raises:
+            TypeError: If interdeps is not an InterDependencies_ instance.
+            RuntimeError: If the dataset has already been started.
+
         """
+        if override is not None:
+            warnings.warn(
+                _SET_INTERDEPENDENCIES_OVERRIDE_DEPRECATION,
+                QCoDeSDeprecationWarning,
+                stacklevel=2,
+            )
         if not isinstance(interdeps, InterDependencies_):
             raise TypeError(
                 f"Wrong input type. Expected InterDepencies_, got {type(interdeps)}"
@@ -583,6 +727,8 @@ class DataSet(BaseDataSet):
             mssg = "Can not set interdependencies on a DataSet that has been started."
             raise RuntimeError(mssg)
         self._rundescriber = RunDescriber(interdeps, shapes=shapes)
+        if not self.pristine:
+            self._rundescriber = _freeze_rundescriber(self._rundescriber)
 
     def add_metadata(self, tag: str, metadata: Any) -> None:
         """
@@ -675,30 +821,17 @@ class DataSet(BaseDataSet):
         """
         if not self._started:
             self._perform_start_actions(start_bg_writer=start_bg_writer)
-            self._started = True
 
-    def _perform_start_actions(self, start_bg_writer: bool) -> None:
+    def _perform_start_actions(
+        self, start_bg_writer: bool, snapshot: str | None = None
+    ) -> None:
         """
         Perform the actions that must take place once the run has been started
         """
+        self._rundescriber = _freeze_rundescriber(self._rundescriber)
         paramspecs = new_to_old(self._rundescriber.interdeps).paramspecs
 
-        for spec in paramspecs:
-            add_parameter(
-                spec, conn=self.conn, run_id=self.run_id, insert_into_results_table=True
-            )
-
-        desc_str = serial.to_json_for_storage(self.description)
-
-        update_run_description(self.conn, self.run_id, desc_str)
-
-        set_run_timestamp(self.conn, self.run_id)
-
-        pdl_str = links_to_str(self._parent_dataset_links)
-        update_parent_datasets(self.conn, self.run_id, pdl_str)
-
         writer_status = self._writer_status
-
         write_in_background_status = writer_status.write_in_background
         if (
             write_in_background_status is not None
@@ -709,6 +842,39 @@ class DataSet(BaseDataSet):
                 "be written either in the background or in the "
                 "main thread. You cannot mix."
             )
+        if start_bg_writer and (self.subscribers or self._pending_subscribers):
+            raise NotImplementedError(
+                f"{_SUBSCRIBERS_WITH_BACKGROUND_WRITING_ERROR} The subscribers of "
+                "this DataSet keep running until they are removed with "
+                "unsubscribe_all()."
+            )
+
+        with atomic(self.conn) as conn:
+            for spec in paramspecs:
+                add_parameter(
+                    spec,
+                    conn=conn,
+                    run_id=self.run_id,
+                    # The results table is created wholesale by the backend
+                    # just below, so only the layouts/dependencies are updated
+                    # here.
+                    insert_into_results_table=False,
+                )
+
+            desc_str = serial.to_json_for_storage(self.description)
+            update_run_description(conn, self.run_id, desc_str)
+
+            set_run_timestamp(conn, self.run_id)
+
+            pdl_str = links_to_str(self._parent_dataset_links)
+            update_parent_datasets(conn, self.run_id, pdl_str)
+
+            if snapshot is not None:
+                self.add_snapshot(snapshot)
+
+            # Backend setup changes the results storage, not the runs row.
+            self._results_backend.setup_on_start()
+
         if start_bg_writer:
             writer_status.write_in_background = True
             if writer_status.bg_writer is None:
@@ -722,6 +888,12 @@ class DataSet(BaseDataSet):
 
         writer_status.active_datasets.add(self.run_id)
         self.cache.prepare()
+
+        # Now that the dataset is started (and, for split raw data storage, the
+        # results table exists in the per-dataset file), create any subscribers
+        # that were requested while the dataset was still pristine.
+        self._start_pending_subscribers()
+        self._started = True
 
     def mark_completed(self) -> None:
         """
@@ -770,14 +942,17 @@ class DataSet(BaseDataSet):
         writer_status = self._writer_status
 
         if writer_status.write_in_background:
-            item = {
+            item: dict[str, Any] = {
                 "keys": list(expected_keys),
                 "values": values,
                 "table_name": self.table_name,
+                # None means the main database; a separate backend gives the
+                # per-dataset file the background writer should write to.
+                "results_db_path": self._results_backend.results_db_path,
             }
             writer_status.data_write_queue.put(item)
         else:
-            insert_many_values(self.conn, self.table_name, list(expected_keys), values)
+            self._results_backend.insert_results(list(expected_keys), values)
 
     def _raise_if_not_writable(self) -> None:
         if self.pristine:
@@ -869,8 +1044,9 @@ class DataSet(BaseDataSet):
 
         else:
             valid_param_names = self._validate_parameters(*params)
-        return get_parameter_data(
-            self.conn, self.table_name, valid_param_names, start, end, callback
+
+        return self._results_backend.read_parameter_data(
+            valid_param_names, start, end, callback
         )
 
     def to_pandas_dataframe_dict(
@@ -1150,13 +1326,80 @@ class DataSet(BaseDataSet):
         state: Any | None = None,
         callback_kwargs: Mapping[str, Any] | None = None,
     ) -> str:
+        writer_status = self._writer_status
+        # Background writing is tracked per database, so also check that it is
+        # this run that is being written. A dataset that has not been started
+        # can be subscribed to; starting it in the background then raises.
+        if (
+            writer_status.write_in_background
+            and self.run_id in writer_status.active_datasets
+        ):
+            raise NotImplementedError(_SUBSCRIBERS_WITH_BACKGROUND_WRITING_ERROR)
         subscriber_id = uuid.uuid4().hex
+        if not self._results_table_exists:
+            # The results table does not exist yet - this happens with split
+            # raw data storage, where the table lives in the per-dataset file
+            # created only when the dataset is started. A subscriber has
+            # nothing to observe before the dataset is started, so defer
+            # creating it (and its SQL trigger) until then.
+            self._queue_pending_subscriber(
+                subscriber_id, callback, min_wait, min_count, state, callback_kwargs
+            )
+            return subscriber_id
+        self._create_and_start_subscriber(
+            subscriber_id, callback, min_wait, min_count, state, callback_kwargs
+        )
+        return subscriber_id
+
+    def _create_and_start_subscriber(
+        self,
+        subscriber_id: str,
+        callback: Callable[[Any, int, Any | None], None],
+        min_wait: int,
+        min_count: int,
+        state: Any | None,
+        callback_kwargs: Mapping[str, Any] | None,
+    ) -> None:
+        """Create a :class:`_Subscriber` (and its SQL trigger) and start it."""
         subscriber = _Subscriber(
             self, subscriber_id, callback, state, min_wait, min_count, callback_kwargs
         )
         self.subscribers[subscriber_id] = subscriber
         subscriber.start()
-        return subscriber_id
+
+    def _queue_pending_subscriber(
+        self,
+        subscriber_id: str,
+        callback: Callable[[Any, int, Any | None], None],
+        min_wait: int,
+        min_count: int,
+        state: Any | None,
+        callback_kwargs: Mapping[str, Any] | None,
+    ) -> None:
+        """Record a subscription requested before the dataset was started, to
+        be materialised once the results table exists (see
+        :meth:`_start_pending_subscribers`)."""
+        self._pending_subscribers[subscriber_id] = {
+            "callback": callback,
+            "min_wait": min_wait,
+            "min_count": min_count,
+            "state": state,
+            "callback_kwargs": callback_kwargs,
+        }
+
+    def _start_pending_subscribers(self) -> None:
+        """Materialise subscriptions that were requested before the dataset was
+        started (and thus before the results table existed)."""
+        for subscriber_id, kwargs in self._pending_subscribers.items():
+            self._create_and_start_subscriber(
+                subscriber_id,
+                kwargs["callback"],
+                kwargs["min_wait"],
+                kwargs["min_count"],
+                kwargs["state"],
+                kwargs["callback_kwargs"],
+            )
+        self._pending_subscribers.clear()
 
     def subscribe_from_config(self, name: str) -> str:
         """
@@ -1196,7 +1439,11 @@ class DataSet(BaseDataSet):
         """
         Remove subscriber with the provided uuid
         """
-        with atomic(self.conn) as conn:
+        if uuid in self._pending_subscribers:
+            # Not yet materialised into a real subscriber/trigger.
+            del self._pending_subscribers[uuid]
+            return
+        with atomic(self._results_conn) as conn:
             sub = self.subscribers[uuid]
             remove_trigger(conn, sub.trigger_id)
             sub.schedule_stop()
@@ -1207,12 +1454,16 @@ class DataSet(BaseDataSet):
         """
         Remove all subscribers
         """
+        # Drop subscriptions that were deferred before the dataset started and
+        # never materialised into real subscribers/triggers.
+        self._pending_subscribers.clear()
         sql = """
         SELECT name FROM sqlite_master
         WHERE type = 'trigger'
         """
-        triggers = atomic_transaction(self.conn, sql).fetchall()
-        with atomic(self.conn) as conn:
+        data_conn = self._results_conn
+        triggers = atomic_transaction(data_conn, sql).fetchall()
+        with atomic(data_conn) as conn:
             for (trigger,) in triggers:
                 remove_trigger(conn, trigger)
             for sub in self.subscribers.values():
@@ -1225,7 +1476,7 @@ class DataSet(BaseDataSet):
         return get_data_by_tag_and_table_name(self.conn, tag, self.table_name)
 
     def __len__(self) -> int:
-        return length(self.conn, self.table_name)
+        return self._results_backend.results_length()
 
     def __repr__(self) -> str:
         out = []
@@ -1452,11 +1703,11 @@ class DataSet(BaseDataSet):
                 else:
                     log.debug("Successfully wrote result to disk")
                 self._results = []
-            except Exception as e:
+            except Exception:
                 if writer_status.write_in_background:
-                    log.warning(f"Could not enqueue result; {e}")
+                    log.exception("Could not enqueue result")
                 else:
-                    log.warning(f"Could not commit to database; {e}")
+                    log.exception("Could not commit to database")
         else:
             log.debug("No results to flush")
 
@@ -1519,12 +1770,20 @@ class DataSet(BaseDataSet):
                 num_digits = len(str(num_files))
                 file_name_template = f"ds_{{:0{num_digits}d}}.nc"
                 for i in trange(num_files, desc="Writing individual files"):
+                    row_dataset = self.to_xarray_dataset(start=i + 1, end=i + 1)
+                    # the snapshot is added once to the combined file below
+                    # rather than written to every temporary file
+                    row_dataset.attrs["snapshot"] = "null"
                     xarray_to_h5netcdf_with_complex_numbers(
-                        self.to_xarray_dataset(start=i + 1, end=i + 1),
+                        row_dataset,
                         temp_path / file_name_template.format(i),
+                        # these files are temporary and immediately recombined
+                        # into the final file so compressing them only costs time
+                        compression_level=0,
                     )
                 files = tuple(temp_path.glob("*.nc"))
                 data = xr.open_mfdataset(files)
+                data.attrs["snapshot"] = self._snapshot_raw or "null"
                 try:
                     log.info(
                         "Combining temp files into one file.",
@@ -1537,7 +1796,10 @@ class DataSet(BaseDataSet):
                         },
                     )
                     xarray_to_h5netcdf_with_complex_numbers(
-                        data, file_path, compute=False
+                        data,
+                        file_path,
+                        compute=False,
+                        snapshot_in_group=qcodes.config.dataset.export_netcdf_snapshot_in_group,
                     )
                 finally:
                     data.close()
@@ -1633,7 +1895,7 @@ def load_by_run_spec(
         )
 
         if len(guids) == 1:
-            d = load_by_guid(guids[0], internal_conn)
+            d = load_by_guid(guids[0], internal_conn, read_only=read_only)
         elif len(guids) > 1:
             print(generate_dataset_table(guids, conn=internal_conn))
             raise NameError(
@@ -1746,7 +2008,7 @@ def load_by_id(
             raise ValueError(
                 f"Run with run_id {run_id} does not exist in the database: {internal_conn.path_to_dbfile}"
             )
-        d = _get_datasetprotocol_from_guid(guid, internal_conn)
+        d = _get_datasetprotocol_from_guid(guid, internal_conn, read_only=read_only)
     finally:
         # dataset takes ownership of the connection but DataSetInMem does not
         if not conn and not isinstance(d, DataSet):
@@ -1789,7 +2051,7 @@ def load_by_guid(
 
     # this function raises a RuntimeError if more than one run matches the GUID
     try:
-        d = _get_datasetprotocol_from_guid(guid, internal_conn)
+        d = _get_datasetprotocol_from_guid(guid, internal_conn, read_only=read_only)
     finally:
         # dataset takes ownership of the connection but DataSetInMem does not
         if not conn and not isinstance(d, DataSet):
@@ -1839,7 +2101,7 @@ def load_by_counter(
     # this function raises a RuntimeError if more than one run matches the GUID
     try:
         guid = get_guid_from_expid_and_counter(internal_conn, exp_id, counter)
-        d = _get_datasetprotocol_from_guid(guid, internal_conn)
+        d = _get_datasetprotocol_from_guid(guid, internal_conn, read_only=read_only)
     finally:
         # dataset takes ownership of the connection but DataSetInMem does not
         if not conn and not isinstance(d, DataSet):
@@ -1849,7 +2111,7 @@ def load_by_counter(
 
 
 def _get_datasetprotocol_from_guid(
-    guid: str, conn: AtomicConnection
+    guid: str, conn: AtomicConnection, *, read_only: bool = False
 ) -> DataSetProtocol:
     run_id = get_runid_from_guid(conn, guid)
     if run_id is None:
@@ -1875,8 +2137,15 @@ def _get_datasetprotocol_from_guid(
                 return d
 
     result_table_name = _get_result_table_name_by_guid(conn, guid)
-    if _check_if_table_found(conn, result_table_name):
-        d = DataSet(conn=conn, run_id=run_id)
+    # The results table is absent from the main DB when raw data is stored in a
+    # separate per-dataset SQLite file. Such runs are marked with a
+    # raw_data_db_path; anything else without a results table is an in-memory
+    # (netcdf-backed) dataset.
+    if (
+        _check_if_table_found(conn, result_table_name)
+        or get_raw_data_db_path_for_run(conn, run_id) is not None
+    ):
+        d = DataSet(conn=conn, run_id=run_id, read_only=read_only)
     else:
         d = DataSetInMem._load_from_db(conn=conn, guid=guid)
 

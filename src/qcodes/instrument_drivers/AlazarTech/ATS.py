@@ -145,7 +145,7 @@ class AlazarTechATS(Instrument):
         self._handle = self.api.get_board_by_system_id(system_id, board_id)
 
         if not self._handle:
-            raise Exception(
+            raise RuntimeError(
                 f"AlazarTech_ATS not found at system {system_id}, board {board_id}"
             )
 
@@ -322,7 +322,7 @@ class AlazarTechATS(Instrument):
         get_processed_data: str | None = None,
         allocated_buffers: int | None = None,
         buffer_timeout: int | None = None,
-        acquisition_controller: AcquisitionController[OutputType] | None = None,
+        acquisition_controller: AcquisitionInterface[OutputType] | None = None,
     ) -> OutputType:
         """
         Perform a single acquisition with the Alazar board, and set certain
@@ -380,7 +380,7 @@ class AlazarTechATS(Instrument):
         # endregion
         mode = self.mode.get()
         if mode not in ("TS", "NPT"):
-            raise Exception(
+            raise NotImplementedError(
                 "Only the 'TS' and 'NPT' modes are implemented at this point"
             )
 
@@ -566,14 +566,13 @@ class AlazarTechATS(Instrument):
         time_done_free_mem = time.perf_counter()
         # check if all parameters are up to date
         # Getting IDN is very slow so skip that
-        for _, p in self.parameters.items():
-            if isinstance(p, TraceParameter):
-                if p.synced_to_card is False:
-                    raise RuntimeError(
-                        f"TraceParameter {p} not synced to "
-                        f"Alazar card detected. Aborting. Data "
-                        f"may be corrupt"
-                    )
+        for p in self.parameters.values():
+            if isinstance(p, TraceParameter) and p.synced_to_card is False:
+                raise RuntimeError(
+                    f"TraceParameter {p} not synced to "
+                    f"Alazar card detected. Aborting. Data "
+                    f"may be corrupt"
+                )
 
         # Compute the total transfer time, and display performance information.
         end_time = time.perf_counter()
@@ -682,7 +681,7 @@ class AlazarTechATS(Instrument):
             # is set as an integer and not value mapped so we use a different
             # parameter to represent it
         elif self.sample_rate.get() == "EXTERNAL_CLOCK":
-            raise Exception(
+            raise RuntimeError(
                 "External clock is used, alazar driver "
                 "could not determine sample speed."
             )
@@ -851,13 +850,11 @@ class AcquisitionInterface[OutputType]:
         The Alazar instrument will call this method right before
         'AlazarStartCapture' is called
         """
-        pass
 
     def pre_acquire(self) -> None:
         """
         This method is called immediately after 'AlazarStartCapture' is called
         """
-        pass
 
     def handle_buffer(
         self, buffer: npt.NDArray, buffer_number: int | None = None
@@ -898,10 +895,9 @@ class AcquisitionInterface[OutputType]:
                 to local memory at the time of this callback.
 
         """
-        pass
 
 
-class AcquisitionController[OutputType](Instrument, AcquisitionInterface[Any]):
+class AcquisitionController[OutputType](Instrument, AcquisitionInterface[OutputType]):
     """
     Compatibility class. The methods of :class:`AcquisitionController`
     have been extracted. This class is the base class fro AcquisitionInterfaces
@@ -930,16 +926,3 @@ class AcquisitionController[OutputType](Instrument, AcquisitionInterface[Any]):
         :return: reference to the Alazar instrument
         """
         return self._alazar
-
-
-if not TYPE_CHECKING:
-    from typing import TypeVar
-
-    from qcodes.utils.deprecate import _make_deprecated_typevars_getattr
-
-    __getattr__ = _make_deprecated_typevars_getattr(
-        __name__,
-        {
-            "OutputType": TypeVar("OutputType"),
-        },
-    )

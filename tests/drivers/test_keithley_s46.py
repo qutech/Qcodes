@@ -1,4 +1,5 @@
 import logging
+from typing import TYPE_CHECKING
 
 import pytest
 from pytest import FixtureRequest, LogCaptureFixture
@@ -7,6 +8,9 @@ from qcodes.instrument_drivers.Keithley.Keithley_s46 import (
     KeithleyS46,
     KeithleyS46LockAcquisitionError,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 
 def test_aliases_dict() -> None:
@@ -23,12 +27,12 @@ def test_aliases_dict() -> None:
         return offset_dict[alias[0]] + int(alias[1:])
 
     assert all(
-        [nr == calc_channel_nr(al) for al, nr in KeithleyS46.channel_numbers.items()]
+        nr == calc_channel_nr(al) for al, nr in KeithleyS46.channel_numbers.items()
     )
 
 
 @pytest.fixture(scope="function")
-def s46_six():
+def s46_six() -> "Generator[KeithleyS46, None, None]":
     """
     A six channel-per-relay instrument
     """
@@ -43,7 +47,7 @@ def s46_six():
 
 
 @pytest.fixture(scope="function")
-def s46_four():
+def s46_four() -> "Generator[KeithleyS46, None, None]":
     """
     A four channel-per-relay instrument
     """
@@ -136,7 +140,7 @@ def test_channel_number_invariance(s46_four: KeithleyS46, s46_six: KeithleyS46) 
     channel aliases should represent the same channel. See also page 2-5 of the
     manual (e.g. B1 is *always* channel 7)
     """
-    for alias in KeithleyS46.channel_numbers.keys():
+    for alias in KeithleyS46.channel_numbers:
         if hasattr(s46_four, alias) and hasattr(s46_six, alias):
             channel_four = getattr(s46_four, alias)
             channel_six = getattr(s46_six, alias)

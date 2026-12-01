@@ -2,18 +2,24 @@ from __future__ import annotations
 
 import collections.abc
 import logging
+import operator
 import time
 import warnings
 from collections.abc import Iterator, MutableSet
 from contextlib import contextmanager
 from datetime import datetime
 from functools import cached_property, wraps
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, overload
 
 import numpy as np
 from typing_extensions import TypedDict, TypeVar
 
-from qcodes.metadatable import Metadatable, MetadatableWithName
+from qcodes.metadatable import (
+    Metadatable,
+    MetadatableWithName,
+    SnapshotUpdate,
+    normalize_snapshot_update,
+)
 from qcodes.parameters import ParamSpecBase
 from qcodes.utils import (
     DelegateAttributes,
@@ -31,6 +37,7 @@ from qcodes.validators import (
 )
 
 from ..utils.types import NumberType
+from . import parameter_access as _parameter_access
 from .cache import _Cache, _CacheProtocol
 from .named_repr import named_repr
 from .permissive_range import permissive_range
@@ -44,7 +51,7 @@ ParamRawDataType = Any
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Sized
     from types import TracebackType
-    from typing import NotRequired
+    from typing import Concatenate, NotRequired
 
     from qcodes.dataset.data_set_protocol import ValuesType
     from qcodes.instrument import InstrumentBase
@@ -65,6 +72,17 @@ InstrumentTypeVar_co = TypeVar(
 )
 
 LOG = logging.getLogger(__name__)
+
+
+class _SetFunction[ValueT](Protocol):
+    """
+    Signature of the ``set`` method that ``ParameterBase`` generates by
+    wrapping ``set_raw``. Unlike ``Callable[..., None]`` this keeps the type
+    of the value so that ``parameter.set(value)`` is type checked in the same
+    way as ``parameter(value)``.
+    """
+
+    def __call__(self, value: ValueT, **kwargs: Any) -> None: ...
 
 
 class _SetParamContext:
@@ -252,6 +270,119 @@ class ParameterBaseKWArgs(
     """
 
 
+# The four helpers below convert between a parameter value and its raw
+# counterpart. They are deliberately duck typed: they assume that the caller
+# does not set ``scale``/``offset`` unless the data type is numeric, and either
+# check for an iterable up front or fall back on catching ``TypeError``.
+# Taking and returning ``Any`` keeps that boundary explicit, and keeps the
+# generic ``ParameterDataTypeVar`` out of the arithmetic.
+
+
+_CONVERSION_KIND: dict[Callable[[Any, Any], Any], str] = {
+    operator.mul: "scale",
+    operator.truediv: "scale",
+    operator.add: "offset",
+    operator.sub: "offset",
+}
+
+
+def _apply_elementwise(
+    value: Any,
+    conversion: Iterable[float],
+    operation: Callable[[Any, Any], Any],
+) -> tuple[Any, ...]:
+    """Combine ``value`` and ``conversion`` element by element.
+
+    Args:
+        value: The (iterable) value to convert.
+        conversion: The scale or offset to apply, one element per value.
+        operation: The arithmetic operation to apply to each pair of elements.
+            The operation also determines the name of the conversion used in
+            the error message.
+
+    Returns:
+        The converted values.
+
+    Raises:
+        ValueError: If ``value`` and ``conversion`` are of different length.
+
+    """
+    try:
+        return tuple(
+            operation(val, sub_value)
+            for val, sub_value in zip(value, conversion, strict=True)
+        )
+    except ValueError as err:
+        kind = _CONVERSION_KIND[operation]
+        raise ValueError(
+            f"Cannot apply {kind} of length {_length_for_error(conversion)} "
+            f"to a value of length {_length_for_error(value)}."
+        ) from err
+
+
+def _length_for_error(obj: Any) -> str:
+    """The length of ``obj`` for use in an error message."""
+    if isinstance(obj, collections.abc.Sized):
+        return str(len(obj))
+    return "unknown"
+
+
+def _scale_raw_value(raw_value: Any, scale: float | Iterable[float]) -> Any:
+    """Multiply a value by ``scale`` on the way to the instrument."""
+    if isinstance(scale, collections.abc.Iterable):
+        # Scale contains multiple elements, one for each value
+        return _apply_elementwise(raw_value, scale, operator.mul)
+    if isinstance(raw_value, collections.abc.Sequence):
+        # Multiplying a sequence by a number repeats it rather than
+        # scaling its elements, so these must be handled element wise.
+        return tuple(val * scale for val in raw_value)
+    # Use single scale for all values
+    return raw_value * scale
+
+
+def _offset_raw_value(raw_value: Any, offset: float | Iterable[float]) -> Any:
+    """Add ``offset`` to a value on the way to the instrument."""
+    if isinstance(offset, collections.abc.Iterable):
+        # offset contains multiple elements, one for each value
+        return _apply_elementwise(raw_value, offset, operator.add)
+    if isinstance(raw_value, collections.abc.Sequence):
+        # Adding a number to a sequence is an error, so these must be
+        # handled element wise.
+        return tuple(val + offset for val in raw_value)
+    # Use single offset for all values
+    return raw_value + offset
+
+
+def _unoffset_value(value: Any, offset: float | Iterable[float]) -> Any:
+    """Subtract ``offset`` from a value coming back from the instrument."""
+    try:
+        return value - offset
+    except TypeError:
+        if isinstance(offset, collections.abc.Iterable):
+            # offset contains multiple elements, one for each value
+            return _apply_elementwise(value, offset, operator.sub)
+        elif isinstance(value, collections.abc.Iterable):
+            # Use single offset for all values
+            return tuple(val - offset for val in value)
+        else:
+            raise
+
+
+def _unscale_value(value: Any, scale: float | Iterable[float]) -> Any:
+    """Divide a value coming back from the instrument by ``scale``."""
+    try:
+        return value / scale
+    except TypeError:
+        if isinstance(scale, collections.abc.Iterable):
+            # Scale contains multiple elements, one for each value
+            return _apply_elementwise(value, scale, operator.truediv)
+        elif isinstance(value, collections.abc.Iterable):
+            # Use single scale for all values
+            return tuple(val / scale for val in value)
+        else:
+            raise
+
+
 class ParameterBase(
     MetadatableWithName, Generic[ParameterDataTypeVar, InstrumentTypeVar_co]
 ):
@@ -358,9 +489,10 @@ class ParameterBase(
         self,
         name: str,
         *,
-        # mypy seems to be confused here. The bound and default for InstrumentTypeVar_co
-        # contains None but mypy will not allow None as a default as of v 1.19.0
-        instrument: InstrumentTypeVar_co = None,  # type: ignore[assignment]
+        # The bound and default for InstrumentTypeVar_co contain None, but
+        # neither mypy (as of v1.19.0) nor ty accept None as the default for a
+        # parameter annotated with the type variable itself.
+        instrument: InstrumentTypeVar_co = None,  # type: ignore[assignment]  # ty: ignore[invalid-parameter-default]
         snapshot_get: bool = True,
         metadata: Mapping[Any, Any] | None = None,
         step: float | None = None,
@@ -450,7 +582,7 @@ class ParameterBase(
                 f"{self.full_name} is not allowed."
             )
 
-        self.set: Callable[..., None]
+        self.set: _SetFunction[ParameterDataTypeVar]
         self._settable: bool = False
         if self._implements_set_raw:
             self.set = self._wrap_set(self.set_raw)
@@ -699,7 +831,7 @@ class ParameterBase(
 
     def snapshot_base(
         self,
-        update: bool | None = True,
+        update: bool | SnapshotUpdate | None = "Only_invalid",
         params_to_skip_update: Sequence[str] | None = None,
     ) -> dict[Any, Any]:
         """
@@ -712,17 +844,25 @@ class ParameterBase(
         parameter.
 
         Args:
-            update: If True, update the state by calling ``parameter.get()``
-                unless ``snapshot_get`` of the parameter is ``False``.
-                If ``update`` is ``None``, use the current value from the
-                ``cache`` unless the cache is invalid. If ``False``, never call
-                ``parameter.get()``.
+            update: What to do about the value stored in the snapshot.
+
+                * ``"All"``: update the state by calling ``parameter.get()``
+                  unless ``snapshot_get`` of the parameter is ``False``.
+                * ``"Only_invalid"`` (the default): call ``parameter.get()``
+                  only if the parameter's cache is invalid, i.e. use
+                  ``cache.get(get_if_invalid=True)``, otherwise use the cached
+                  value. This never calls ``get()`` if ``snapshot_get`` is
+                  ``False`` or the parameter is not gettable.
+                * ``"Never"``: never call ``parameter.get()``, always use the
+                  latest cached value.
             params_to_skip_update: No effect but may be passed from superclass
 
         Returns:
             base snapshot
 
         """
+        update = normalize_snapshot_update(update)
+
         if self.snapshot_exclude:
             warnings.warn(
                 f"Parameter ({self.full_name}) is used in the snapshot while it "
@@ -735,15 +875,18 @@ class ParameterBase(
         if self.snapshot_value:
             has_get = self.gettable
             allowed_to_call_get_when_snapshotting = (
-                self._snapshot_get and update is not False
+                self._snapshot_get and update != "Never"
             )
             can_call_get_when_snapshotting = (
                 allowed_to_call_get_when_snapshotting and has_get
             )
 
-            if can_call_get_when_snapshotting and update:
+            if can_call_get_when_snapshotting and update == "All":
                 state["value"] = self.get()
             else:
+                # ``get_if_invalid`` is True only for ``"Only_invalid"`` (when
+                # the parameter is gettable and ``snapshot_get`` is True), so
+                # that only parameters with an invalid cache are refreshed.
                 state["value"] = self.cache.get(
                     get_if_invalid=can_call_get_when_snapshotting
                 )
@@ -754,7 +897,7 @@ class ParameterBase(
 
         if isinstance(state["ts"], datetime):
             dttime: datetime = state["ts"]
-            state["ts"] = dttime.strftime("%Y-%m-%d %H:%M:%S")
+            state["ts"] = dttime.isoformat(sep=" ", timespec="seconds")
 
         for attr in set(self._meta_attrs):
             if attr == "instrument" and self._instrument is not None:
@@ -798,25 +941,11 @@ class ParameterBase(
         # transverse transformation in reverse order as compared to
         # getter: apply scale first
         if self.scale is not None:
-            if isinstance(self.scale, collections.abc.Iterable):
-                # Scale contains multiple elements, one for each value
-                raw_value = tuple(
-                    val * scale for val, scale in zip(raw_value, self.scale)
-                )
-            else:
-                # Use single scale for all values
-                raw_value = raw_value * self.scale
+            raw_value = _scale_raw_value(raw_value, self.scale)
 
         # apply offset next
         if self.offset is not None:
-            if isinstance(self.offset, collections.abc.Iterable):
-                # offset contains multiple elements, one for each value
-                raw_value = tuple(
-                    val + offset for val, offset in zip(raw_value, self.offset)
-                )
-            else:
-                # Use single offset for all values
-                raw_value = raw_value + self.offset
+            raw_value = _offset_raw_value(raw_value, self.offset)
 
         # parser last
         if self.set_parser is not None:
@@ -827,6 +956,9 @@ class ParameterBase(
     def _from_raw_value_to_value(
         self, raw_value: ParamRawDataType
     ) -> ParameterDataTypeVar:
+        # ``value`` keeps the parameter's data type as its declared type; the
+        # offset and scale transformations below rely on duck typing and are
+        # therefore delegated to the helpers at the top of this module.
         value: ParameterDataTypeVar
 
         if self.get_parser is not None:
@@ -834,53 +966,25 @@ class ParameterBase(
         else:
             value = raw_value
 
-        # the code below is not very type safe but relies on duck typing / try except
-        # and assumes the user does not set scale/offset unless the datatype is numeric
-        # this should probably be rewritten but for now we ignore type errors
         # apply offset first (native scale)
-
         if self.offset is not None and value is not None:
-            # offset values
-            try:
-                value = value - self.offset  # type: ignore[operator,assignment]
-            except TypeError:
-                if isinstance(self.offset, collections.abc.Iterable):
-                    # offset contains multiple elements, one for each value
-                    value = tuple(  # type: ignore[assignment]
-                        val - offset
-                        for val, offset in zip(value, self.offset)  # type: ignore[call-overload]
-                    )
-                elif isinstance(value, collections.abc.Iterable):
-                    # Use single offset for all values
-                    value = tuple(val - self.offset for val in value)  # type: ignore[assignment]
-                else:
-                    raise
+            value = _unoffset_value(value, self.offset)
 
         # scale second
         if self.scale is not None and value is not None:
-            # Scale values
-            try:
-                value = value / self.scale  # type: ignore[assignment,operator]
-            except TypeError:
-                if isinstance(self.scale, collections.abc.Iterable):
-                    # Scale contains multiple elements, one for each value
-                    value = tuple(val / scale for val, scale in zip(value, self.scale))  # type: ignore[call-overload,assignment]
-                elif isinstance(value, collections.abc.Iterable):
-                    # Use single scale for all values
-                    value = tuple(val / self.scale for val in value)  # type: ignore[assignment]
-                else:
-                    raise
+            value = _unscale_value(value, self.scale)
 
         if self.inverse_val_mapping is not None:
             if value in self.inverse_val_mapping:
                 value = self.inverse_val_mapping[value]
-            else:
+            elif value is not None:
+                # an empty cache (None) is returned as it is
                 try:
                     value = self.inverse_val_mapping[int(value)]  # type: ignore[call-overload]
                 except (ValueError, KeyError):
                     raise KeyError(f"'{value}' not in val_mapping")
 
-        return value  # pyright: ignore[reportReturnType]
+        return value
 
     def _wrap_get(
         self, get_function: Callable[..., ParamRawDataType]
@@ -893,6 +997,12 @@ class ParameterBase(
                 raise NotImplementedError(
                     f"Trying to get an abstract parameter: {self.full_name}"
                 )
+            sinks = _parameter_access._active_sinks.get()
+            timestamp = t0 = 0.0
+            if sinks:
+                timestamp = time.time()
+                t0 = time.perf_counter()
+            raw_value = None
             try:
                 # There might be cases where a .get also has args/kwargs
                 raw_value = get_function(*args, **kwargs)
@@ -904,15 +1014,46 @@ class ParameterBase(
 
                 self.cache._update_with(value=value, raw_value=raw_value)
 
-                return value
-
             except Exception as e:
+                if sinks:
+                    _parameter_access._record(
+                        sinks,
+                        self,
+                        "get",
+                        value=None,
+                        raw_value=raw_value,
+                        timestamp=timestamp,
+                        duration=time.perf_counter() - t0,
+                        exception=e,
+                    )
                 e.args = (*e.args, f"getting {self}")
-                raise e
+                raise
+
+            if sinks:
+                _parameter_access._record(
+                    sinks,
+                    self,
+                    "get",
+                    value=value,
+                    raw_value=raw_value,
+                    timestamp=timestamp,
+                    duration=time.perf_counter() - t0,
+                )
+            return value
 
         return get_wrapper
 
-    def _wrap_set(self, set_function: Callable[..., None]) -> Callable[..., None]:
+    def _wrap_set(
+        self, set_function: Callable[Concatenate[ParamRawDataType, ...], None]
+    ) -> _SetFunction[ParameterDataTypeVar]:
+        # ``set_function`` (normally ``set_raw``) is called with the raw value
+        # followed by any keyword arguments given to ``set``. It is deliberately
+        # not typed as ``_SetFunction[ParamRawDataType]``: that protocol requires
+        # accepting arbitrary keyword arguments, which ``set_raw`` as declared on
+        # this class, and as overridden by most drivers, does not. Requiring
+        # ``**kwargs`` would either reject those implementations or force
+        # ``_SetFunction`` to drop ``**kwargs``, rejecting ``set`` calls with
+        # keyword arguments for parameters whose ``set_raw`` does accept them.
         @wraps(set_function)
         def set_wrapper(value: ParameterDataTypeVar, **kwargs: Any) -> None:
             try:
@@ -930,14 +1071,22 @@ class ParameterBase(
                 # In some cases intermediate sweep values must be used.
                 # Unless `self.step` is defined, get_sweep_values will return
                 # a list containing only `value`.
-                steps = self.get_ramp_values(value, step=self.step)  # type: ignore[arg-type]
+                # The steps are deliberately untyped: ``get_ramp_values`` works
+                # in terms of numbers rather than the parameter's data type.
+                steps: Sequence[Any] = self.get_ramp_values(value, step=self.step)  # type: ignore[arg-type]
 
                 for val_step in steps:
                     # even if the final value is valid we may be generating
                     # steps that are not so validate them too
-                    self.validate(val_step)  # type: ignore[arg-type]
+                    self.validate(val_step)
 
-                    raw_val_step = self._from_value_to_raw_value(val_step)  # type: ignore[arg-type]
+                    sinks = _parameter_access._active_sinks.get()
+                    conversion_start = time.perf_counter() if sinks else 0.0
+                    raw_val_step = self._from_value_to_raw_value(val_step)
+                    # Part of the access's duration, which excludes the delays.
+                    conversion_time = (
+                        time.perf_counter() - conversion_start if sinks else 0.0
+                    )
 
                     # Check if delay between set operations is required
                     t_elapsed = time.perf_counter() - self._t_last_set
@@ -948,8 +1097,23 @@ class ParameterBase(
 
                     # Start timer to measure execution time of set_function
                     t0 = time.perf_counter()
+                    timestamp = time.time() if sinks else 0.0
 
-                    set_function(raw_val_step, **kwargs)
+                    try:
+                        set_function(raw_val_step, **kwargs)
+                    except Exception as e:
+                        if sinks:
+                            _parameter_access._record(
+                                sinks,
+                                self,
+                                "set",
+                                value=val_step,
+                                raw_value=raw_val_step,
+                                timestamp=timestamp,
+                                duration=conversion_time + time.perf_counter() - t0,
+                                exception=e,
+                            )
+                        raise
 
                     # Update last set time (used for calculating delays)
                     self._t_last_set = time.perf_counter()
@@ -960,13 +1124,24 @@ class ParameterBase(
                         # Sleep until total time is larger than self.post_delay
                         time.sleep(self.post_delay - t_elapsed)
 
-                    self.cache._update_with(value=val_step, raw_value=raw_val_step)  # type: ignore[arg-type]
+                    self.cache._update_with(value=val_step, raw_value=raw_val_step)
 
-                    self._call_on_set_callback(val_step)  # type: ignore[arg-type]
+                    self._call_on_set_callback(val_step)
+
+                    if sinks:
+                        _parameter_access._record(
+                            sinks,
+                            self,
+                            "set",
+                            value=val_step,
+                            raw_value=raw_val_step,
+                            timestamp=timestamp,
+                            duration=conversion_time + t_elapsed,
+                        )
 
             except Exception as e:
                 e.args = (*e.args, f"setting {self} to {value}")
-                raise e
+                raise
 
         return set_wrapper
 
@@ -1181,8 +1356,35 @@ class ParameterBase(
         Name of the parameter including the name of the instrument and
         submodule that the parameter may be bound to. The names are separated
         by underscores, like this: ``instrument_submodule_parameter``.
+
+        The name is cached on first access if it is built by the default
+        implementations of :attr:`name_parts`, :attr:`short_name` and
+        :attr:`instrument`, and the name of the instrument is cached too.
+        Otherwise, the name is computed on every access.
         """
-        return "_".join(self.name_parts)
+        full_name: str | None = self.__dict__.get("_cached_full_name")
+        if full_name is None:
+            full_name = "_".join(self.name_parts)
+            if self._has_static_name:
+                self.__dict__["_cached_full_name"] = full_name
+        return full_name
+
+    @cached_property
+    def _has_static_name(self) -> bool:
+        """
+        Whether :attr:`full_name` cannot change after the parameter
+        has been created.
+        """
+        cls = type(self)
+        return (
+            cls.name_parts is ParameterBase.name_parts
+            and cls.short_name is ParameterBase.short_name
+            and cls.instrument is ParameterBase.instrument
+            and (
+                self._instrument is None
+                or getattr(self._instrument, "_has_static_name", False) is True
+            )
+        )
 
     @property
     def register_name(self) -> str:
@@ -1372,7 +1574,7 @@ class ParameterBase(
         if self.vals is None:
             self.vals = new_vals
         elif type(self.vals) is not type(new_vals):
-            logging.warning(
+            LOG.warning(
                 f"Tried to set a new paramtype {paramtype}, but this parameter already has paramtype {self.paramtype} which does not match"
             )
         self.param_spec.type = paramtype
@@ -1591,13 +1793,3 @@ class ParameterSet[P: ParameterBase](MutableSet[P]):  # noqa: PLW1641
         raise NotImplementedError(
             f">+ operation is not defined between ParameterSet and {type(other)}"
         )
-
-
-if not TYPE_CHECKING:
-    from qcodes.utils.deprecate import _make_deprecated_typevars_getattr
-
-    _deprecated_typevars: dict[str, TypeVar] = {
-        "P": TypeVar("P", bound="ParameterBase"),
-    }
-
-    __getattr__ = _make_deprecated_typevars_getattr(__name__, _deprecated_typevars)

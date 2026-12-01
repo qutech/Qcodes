@@ -1,4 +1,3 @@
-import logging
 import re
 import warnings
 from functools import wraps
@@ -71,7 +70,7 @@ class Keysight34980A(VisaInstrument):
 
         self._total_slot = 8
         self._system_slots_info_dict: dict[int, dict[str, str]] | None = None
-        self.module = dict.fromkeys(self.system_slots_info.keys())
+        self.module: dict[int, Keysight34980ASwitchMatrixSubModule] = {}
         self.scan_slots()
         self.connect_message()
 
@@ -122,27 +121,28 @@ class Keysight34980A(VisaInstrument):
     def scan_slots(self) -> None:
         """
         Scan the occupied slots and make an object for each switch matrix
-        module installed
+        module installed. Slots that already have a module are skipped.
         """
-        for slot in self.system_slots_info.keys():
+        for slot in self.system_slots_info:
+            if slot in self.module:
+                continue
             model_string = self.system_slots_info[slot]["model"]
+            sub_module: Keysight34980ASwitchMatrixSubModule
             for model, model_class in KEYSIGHT_MODELS.items():
                 if model in model_string:
                     sub_module_name = f"slot_{slot}_{model}"
                     sub_module = model_class(self, sub_module_name, slot)
-                    self.module[slot] = sub_module
-                    self.add_submodule(sub_module_name, sub_module)
                     break
-            if self.module[slot] is None:
+            else:
                 sub_module_name = f"slot_{slot}_{model_string}_no_driver"
-                sub_module_no_driver = Keysight34980ASwitchMatrixSubModule(
+                sub_module = Keysight34980ASwitchMatrixSubModule(
                     self, sub_module_name, slot
                 )
-                self.module[slot] = sub_module_no_driver
-                self.add_submodule(sub_module_name, sub_module_no_driver)
-                logging.warning(
+                self.log.warning(
                     f"can not find driver for {model_string} in slot {slot}"
                 )
+            self.add_submodule(sub_module_name, sub_module)
+            self.module[slot] = sub_module
 
     @property
     def system_slots_info(self) -> dict[int, dict[str, str]]:
@@ -185,20 +185,3 @@ class Keysight34980A(VisaInstrument):
         else:
             vals.Ints(min_value=1, max_value=self._total_slot).validate(slot)
             self.write(f"ROUT:OPEN:ALL {slot}")
-
-
-if not TYPE_CHECKING:
-    from typing import TypeVar
-
-    from typing_extensions import ParamSpec
-
-    from qcodes.utils.deprecate import _make_deprecated_typevars_getattr
-
-    __getattr__ = _make_deprecated_typevars_getattr(
-        __name__,
-        {
-            "S": TypeVar("S", bound="Keysight34980A"),
-            "T": TypeVar("T"),
-            "P": ParamSpec("P"),
-        },
-    )

@@ -1,5 +1,4 @@
 import gc
-import logging
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,13 +16,21 @@ from qcodes.validators import Numbers
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from typing import Unpack
 
     from pytest_mock import MockerFixture
 
+    from qcodes.instrument import VisaInstrumentKWArgs
+
 
 class MockVisa(VisaInstrument):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        name: str,
+        address: str | None = None,
+        **kwargs: "Unpack[VisaInstrumentKWArgs]",
+    ) -> None:
+        super().__init__(name, address, **kwargs)
         self.state = self.add_parameter(
             "state",
             get_cmd="STAT?",
@@ -58,15 +65,15 @@ class MockVisaHandle(pyvisa.resources.MessageBasedResource):
 
     resource_name: str = "MOCK::INSTR"  # pyright: ignore[reportIncompatibleVariableOverride]
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.state = 0
         self.closed = False
         self._session = None  # required for session property
 
-    def clear(self):
+    def clear(self) -> None:
         self.state = 0
 
-    def close(self):
+    def close(self) -> None:
         # make it an error to ask or write after close
         self.closed = True
 
@@ -89,7 +96,7 @@ class MockVisaHandle(pyvisa.resources.MessageBasedResource):
 
         return len(message)
 
-    def ask(self, cmd):
+    def ask(self, cmd: str) -> float:
         if self.closed:
             raise RuntimeError("Trying to ask a closed instrument")
         if self.state > 10:
@@ -107,7 +114,7 @@ class MockVisaHandle(pyvisa.resources.MessageBasedResource):
         setattr(self, str(name), state)
         return pyvisa.constants.StatusCode.success
 
-    def __del__(self):
+    def __del__(self) -> None:
         pass
 
 
@@ -134,7 +141,8 @@ def _make_mock_visa() -> "Generator[MockVisa, None, None]":
         mv.close()
 
 
-def test_visa_gc_closes_connection(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.usefixtures("automatic_gc_disabled")
+def test_visa_gc_closes_connection() -> None:
     def use_magnet() -> pyvisa.ResourceManager:
         x = AMIModel430(
             "x",
@@ -150,23 +158,80 @@ def test_visa_gc_closes_connection(caplog: pytest.LogCaptureFixture) -> None:
 
     # ensure that any unused instruments that have not been gced are gced before running
     gc.collect()
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="qcodes.instrument.visa"):
-        rm = use_magnet()
-        gc.collect()
+    rm = use_magnet()
+    gc.collect()
     # at this stage the instrument created in use_magnet has gone out of scope
-    # and we have triggered an explicit gc so the weakref.finalize function
-    # has been triggered. We test this
+    # and we have triggered an explicit gc, so the VISA handle should be closed
     # and the instrument should no longer be in the instrument registry
     assert len(Instrument._all_instruments) == 0
     assert len(rm.list_opened_resources()) == 0
-    # the order of the log messages depends on the pyvisa version but regardless
-    # of which version we should see the message about closing the handle
-    assert any(
-        record.message
-        == "Closing VISA handle to x as there are no non weak references to the instrument."
-        for record in caplog.records
+
+
+@pytest.mark.usefixtures("automatic_gc_disabled")
+def test_visa_handle_is_closed_right_away_if_initialization_fails() -> None:
+    """
+    If the initialization of a VISA instrument fails after it has connected,
+    the VISA handle is closed right away rather than when the instrument is
+    garbage collected, so that the resource can be opened again.
+    """
+    handles: list[pyvisa.resources.MessageBasedResource] = []
+
+    class FailsAfterConnecting(VisaInstrument):
+        def __init__(self, name: str, address: str, **kwargs: Any) -> None:
+            super().__init__(name, address, **kwargs)
+            handles.append(self.visa_handle)
+            raise RuntimeError("Unexpected reply")
+
+    with pytest.raises(RuntimeError, match="Unexpected reply"):
+        FailsAfterConnecting(
+            "x", address="GPIB::1::INSTR", pyvisa_sim_file="AMI430.yaml"
+        )
+    (handle,) = handles
+    resource_manager = handle.visalib.resource_manager
+    assert resource_manager is not None
+    assert resource_manager.list_opened_resources() == []
+
+
+@pytest.mark.parametrize(
+    ("error_code", "hint"),
+    [
+        (
+            pyvisa.constants.StatusCode.error_interface_number_not_configured,
+            "interface .* is not configured in VISA",
+        ),
+        (
+            pyvisa.constants.StatusCode.error_resource_not_found,
+            "VISA found no instrument at this address",
+        ),
+    ],
+)
+def test_connect_error_has_hint(
+    mocker: "MockerFixture", error_code: pyvisa.constants.StatusCode, hint: str
+) -> None:
+    mocker.patch.object(
+        MockVisa, "_open_resource", side_effect=pyvisa.VisaIOError(error_code)
     )
+
+    with pytest.raises(pyvisa.VisaIOError) as exc_info:
+        MockVisa("dummy", address="GPIB0::1::INSTR")
+
+    assert exc_info.value.error_code == error_code
+    (note,) = exc_info.value.__notes__
+    assert note.startswith("Could not connect to GPIB0::1::INSTR: ")
+    assert re.search(hint, note)
+
+
+def test_connect_error_without_hint_is_unchanged(mocker: "MockerFixture") -> None:
+    mocker.patch.object(
+        MockVisa,
+        "_open_resource",
+        side_effect=pyvisa.VisaIOError(pyvisa.constants.StatusCode.error_timeout),
+    )
+
+    with pytest.raises(pyvisa.VisaIOError) as exc_info:
+        MockVisa("dummy", address="GPIB0::1::INSTR")
+
+    assert not hasattr(exc_info.value, "__notes__")
 
 
 def test_ask_write_local(mock_visa: MockVisa) -> None:
@@ -199,7 +264,7 @@ def test_ask_write_local(mock_visa: MockVisa) -> None:
 def test_visa_backend(mocker: "MockerFixture", request: FixtureRequest) -> None:
     rm_mock = mocker.patch("qcodes.instrument.visa.pyvisa.ResourceManager")
 
-    address_opened = [None]
+    address_opened: list[str | None] = [None]
 
     class MockBackendVisaInstrument(VisaInstrument):
         _visa_handle = MockVisaHandle()
@@ -209,7 +274,7 @@ def test_visa_backend(mocker: "MockerFixture", request: FixtureRequest) -> None:
             return "sim"
 
     class MockRM:
-        def open_resource(self, address):
+        def open_resource(self, address: str) -> MockVisaHandle:
             address_opened[0] = address
             return MockVisaHandle()
 

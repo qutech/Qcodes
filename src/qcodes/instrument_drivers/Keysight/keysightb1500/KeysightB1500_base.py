@@ -1,7 +1,7 @@
 import re
 import textwrap
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Generic, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Generic, Self, TypedDict, cast
 
 from qcodes.instrument import VisaInstrument, VisaInstrumentKWArgs
 from qcodes.parameters import MultiParameter, Parameter, create_on_off_val_mapping
@@ -55,7 +55,7 @@ class KeysightB1500(VisaInstrument):
 
         self._find_modules()
 
-        self.autozero_enabled: Parameter = self.add_parameter(
+        self.autozero_enabled: Parameter[bool, Self] = self.add_parameter(
             "autozero_enabled",
             unit="",
             label="Autozero enabled of the high-resolution ADC",
@@ -516,9 +516,9 @@ class IVSweepMeasurement(
     def __init__(self, name: str, instrument: KeysightB1500, **kwargs: Any):
         super().__init__(
             name,
-            names=tuple(["param1", "param2"]),
-            units=tuple(["A", "A"]),
-            labels=tuple(["Param1 Current", "Param2 Current"]),
+            names=("param1", "param2"),
+            units=("A", "A"),
+            labels=("Param1 Current", "Param2 Current"),
             shapes=((1,),) * 2,
             setpoint_names=(("Voltage",),) * 2,
             setpoint_labels=(("Voltage",),) * 2,
@@ -664,7 +664,7 @@ class IVSweepMeasurement(
         smu = cast("KeysightB1517A", smu)
 
         if not smu.setup_fnc_already_run:
-            raise Exception(
+            raise RuntimeError(
                 f"Sweep setup has not yet been run successfully on {smu.full_name}"
             )
 
@@ -705,7 +705,7 @@ class IVSweepMeasurement(
         for channel_index in range(n_channels):
             parsed_data_items = [
                 parsed_data[i][channel_index::n_all_data_channels]
-                for i in range(0, n_items_per_data_point)
+                for i in range(n_items_per_data_point)
             ]
             single_channel_data = _FMTResponse(*parsed_data_items)
             convert_dummy_val_to_nan(single_channel_data)
@@ -721,7 +721,7 @@ class IVSweepMeasurement(
         source_voltage_index = n_channels
         parsed_source_voltage_items = [
             parsed_data[i][source_voltage_index::n_all_data_channels]
-            for i in range(0, n_items_per_data_point)
+            for i in range(n_items_per_data_point)
         ]
         self.source_voltage = _FMTResponse(*parsed_source_voltage_items)
 

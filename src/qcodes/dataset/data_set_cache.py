@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -18,6 +18,7 @@ from .exporters.export_to_xarray import (
     load_to_xarray_dataset,
     load_to_xarray_dataset_dict,
 )
+from .exporters.netcdf_snapshot import _resolve_netcdf_snapshot_raw
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
     from qcodes.dataset.sqlite.connection import AtomicConnection
 
     # used in forward refs that cannot be detected
-    from .data_set import DataSet  # noqa F401
+    from .data_set import DataSet  # noqa: F401
     from .data_set_in_memory import DataSetInMem
     from .data_set_protocol import DataSetProtocol, ParameterData
 
@@ -376,10 +377,7 @@ def _merge_data_single_param(
         )
     elif new_values is not None or shape is not None:
         (merged_data, new_write_status) = _create_new_data_dict(new_values, shape)
-    elif existing_values is not None:
-        merged_data = existing_values
-        new_write_status = single_tree_write_status
-    elif shape is None and new_values is None:
+    elif existing_values is not None or (shape is None and new_values is None):
         merged_data = existing_values
         new_write_status = single_tree_write_status
     else:
@@ -442,11 +440,13 @@ def _insert_into_data_dict(
                 data[j] = np.atleast_1d(new_values[i])
         return data, None
     else:
-        if existing_values.dtype.kind in ("U", "S"):
+        if (
+            existing_values.dtype.kind in ("U", "S")
+            and new_values.dtype.itemsize > existing_values.dtype.itemsize
+        ):
             # string type arrays may be too small for the new data
             # read so rescale if needed.
-            if new_values.dtype.itemsize > existing_values.dtype.itemsize:
-                existing_values = existing_values.astype(new_values.dtype)
+            existing_values = existing_values.astype(new_values.dtype)
         n_values = new_values.size
         new_write_status = write_status + n_values
         if new_write_status > existing_values.size:
@@ -496,17 +496,22 @@ class DataSetCacheDeferred(DataSetCacheInMem):
 
     def load_data_from_db(self) -> None:
         if self._data == {}:
-            loaded_data = self._load_xr_dataset()
+            # the raw data does not include the snapshot so skip reading it
+            loaded_data = self._load_xr_dataset(resolve_snapshot=False)
             self._data = self._dataset._from_xarray_dataset_to_qcodes_raw_data(
                 loaded_data
             )
 
-    def _load_xr_dataset(self) -> xr.Dataset:
+    def _load_xr_dataset(self, *, resolve_snapshot: bool = True) -> xr.Dataset:
         import cf_xarray as cf_xr
         import xarray as xr
 
         loaded_data = xr.load_dataset(self._xr_dataset_path, engine="h5netcdf")
         loaded_data = cf_xr.coding.decode_compress_to_multi_index(loaded_data)
+        if resolve_snapshot and "snapshot" in loaded_data.attrs:
+            loaded_data.attrs["snapshot"] = _resolve_netcdf_snapshot_raw(
+                self._xr_dataset_path, loaded_data.attrs["snapshot"]
+            )
         export_info = ExportInfo.from_str(loaded_data.attrs.get("export_info", ""))
         export_info.export_paths["nc"] = str(self._xr_dataset_path)
         loaded_data.attrs["export_info"] = export_info.to_str()
@@ -553,12 +558,15 @@ class DataSetCacheWithDBBackend(DataSetCache["DataSet"]):
             self._loaded_from_completed_ds = True
         if self._data == {}:
             self.prepare()
+        # The connection on which the dataset's results table lives (the main
+        # database, or a separate per-dataset file).
+        data_conn = self._dataset._results_conn
         (
             self._write_status,
             self._read_status,
             self._data,
         ) = load_new_data_from_db_and_append(
-            self._dataset.conn,
+            data_conn,
             self._dataset.table_name,
             self.rundescriber,
             self._write_status,
@@ -570,15 +578,3 @@ class DataSetCacheWithDBBackend(DataSetCache["DataSet"]):
         )
         if not data_not_read:
             self._live = False
-
-
-if not TYPE_CHECKING:
-    from qcodes.utils.deprecate import _make_deprecated_typevars_getattr
-
-    _deprecated_typevars: dict[str, TypeVar] = {
-        "DatasetType_co": TypeVar(
-            "DatasetType_co", bound="DataSetProtocol", covariant=True
-        ),
-    }
-
-    __getattr__ = _make_deprecated_typevars_getattr(__name__, _deprecated_typevars)

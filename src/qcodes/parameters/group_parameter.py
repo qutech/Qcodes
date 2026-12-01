@@ -178,9 +178,8 @@ class Group:
         for p in parameters:
             p._group = self
 
-        if single_instrument:
-            if len({p.root_instrument for p in parameters}) > 1:
-                raise ValueError("All parameters should belong to the same instrument")
+        if single_instrument and len({p.root_instrument for p in parameters}) > 1:
+            raise ValueError("All parameters should belong to the same instrument")
 
         self._instrument = parameters[0].root_instrument
 
@@ -291,7 +290,7 @@ class Group:
             )
         self.instrument.write(command_str)
         for name, p in list(self.parameters.items()):
-            p.cache._set_from_raw_value(calling_dict[name])
+            p.cache.set_from_raw_value(calling_dict[name])
 
     def update(self) -> None:
         """
@@ -314,7 +313,7 @@ class Group:
         )
         ret = self.get_parser(self.instrument.ask(get_command))
         for name, p in list(self.parameters.items()):
-            p.cache._set_from_raw_value(ret[name])
+            p.cache.set_from_raw_value(ret[name])
 
     @property
     def parameters(self) -> OrderedDict[str, GroupParameter]:

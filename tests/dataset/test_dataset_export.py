@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import datetime
+import errno
 import json
 import logging
 import os
 import re
+from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import h5netcdf  # type: ignore[import-untyped]
 import numpy as np
 import pandas as pd
 import pytest
@@ -28,15 +32,26 @@ from qcodes.dataset import (
     load_by_id,
     load_from_netcdf,
     new_data_set,
+    snapshot_from_netcdf,
 )
-from qcodes.dataset.data_set import DataSet
 from qcodes.dataset.data_set_in_memory import DataSetInMem
 from qcodes.dataset.descriptions.dependencies import InterDependencies_
 from qcodes.dataset.descriptions.versioning import serialization as serial
-from qcodes.dataset.experiment_container import Experiment
 from qcodes.dataset.export_config import DataExportType
 from qcodes.dataset.exporters.export_to_pandas import _generate_pandas_index
-from qcodes.dataset.exporters.export_to_xarray import _calculate_index_shape
+from qcodes.dataset.exporters.export_to_xarray import (
+    _TARGET_CHUNK_SIZE_BYTES,
+    _calculate_index_shape,
+    _netcdf_compression_encoding,
+    _rechunk_to_match_encoding,
+    _xarray_data_set_direct,
+    xarray_to_h5netcdf_with_complex_numbers,
+)
+from qcodes.dataset.exporters.netcdf_snapshot import (
+    _resolve_netcdf_snapshot_raw,
+    _snapshot_pointer_location,
+    _write_snapshot_to_group,
+)
 from qcodes.dataset.linked_datasets.links import links_to_str
 from qcodes.parameters import ManualParameter, Parameter, ParamSpecBase
 
@@ -64,7 +79,7 @@ def _make_mock_empty_dataset(experiment: Experiment) -> DataSet:
 
 
 @pytest.fixture(name="mock_dataset")
-def _make_mock_dataset(experiment) -> DataSet:
+def _make_mock_dataset(experiment: Experiment) -> DataSet:
     dataset = new_data_set("dataset")
     xparam = ParamSpecBase("x", "numeric")
     yparam = ParamSpecBase("y", "numeric")
@@ -177,6 +192,31 @@ def _make_mock_dataset_grid_with_shapes(experiment: Experiment) -> DataSet:
     return dataset
 
 
+@pytest.fixture(name="direct_export_dataset")
+def _make_direct_export_dataset(experiment: Experiment) -> DataSet:
+    dataset = new_data_set("direct_export_dataset")
+    xparam = ParamSpecBase("x", "numeric")
+    yparam = ParamSpecBase("y", "numeric")
+    signalparam = ParamSpecBase("signal", "numeric")
+    inferredparam = ParamSpecBase("inferred", "numeric")
+    idps = InterDependencies_(
+        dependencies={signalparam: (xparam, yparam)},
+        inferences={inferredparam: (xparam,)},
+    )
+    dataset.set_interdependencies(idps, shapes={"signal": (2, 2)})
+    return dataset
+
+
+@pytest.fixture(name="independent_export_dataset")
+def _make_independent_export_dataset(experiment: Experiment) -> DataSet:
+    dataset = new_data_set("independent_export_dataset")
+    signalparam = ParamSpecBase("signal", "numeric")
+    inferredparam = ParamSpecBase("inferred", "numeric")
+    idps = InterDependencies_(inferences={inferredparam: (signalparam,)})
+    dataset.set_interdependencies(idps)
+    return dataset
+
+
 @pytest.fixture(name="mock_dataset_grid_incomplete")
 def _make_mock_dataset_grid_incomplete(experiment: Experiment) -> DataSet:
     dataset = new_data_set("dataset")
@@ -284,6 +324,62 @@ def _make_mock_dataset_non_grid(experiment: Experiment) -> DataSet:
     for x, y in zip(x_vals, y_vals):
         results = [{"x": x, "y": y, "z": x + y}]
         dataset.add_results(results)
+    dataset.mark_completed()
+    return dataset
+
+
+@pytest.fixture(name="mock_dataset_non_grid_inferred")
+def _make_mock_dataset_non_grid_inferred(experiment: Experiment) -> DataSet:
+    """Non grid dataset where an inferred parameter is inferred from z."""
+    dataset = new_data_set("dataset")
+    xparam = ParamSpecBase("x", "numeric")
+    yparam = ParamSpecBase("y", "numeric")
+    zparam = ParamSpecBase("z", "numeric")
+    tparam = ParamSpecBase("t", "numeric")
+    idps = InterDependencies_(
+        dependencies={zparam: (xparam, yparam)},
+        inferences={tparam: (zparam,)},
+    )
+    dataset.set_interdependencies(idps)
+
+    num_samples = 50
+
+    rng = np.random.default_rng(1234)
+
+    x_vals = rng.random(num_samples) * 10
+    y_vals = 20 + rng.random(num_samples) * 5
+
+    dataset.mark_started()
+
+    for i, (x, y) in enumerate(zip(x_vals, y_vals)):
+        dataset.add_results([{"x": x, "y": y, "z": x + y, "t": float(i)}])
+    dataset.mark_completed()
+    return dataset
+
+
+@pytest.fixture(name="mock_dataset_non_unique_index_inferred")
+def _make_mock_dataset_non_unique_index_inferred(experiment: Experiment) -> DataSet:
+    """Dataset with a non unique MultiIndex and an inferred parameter."""
+    dataset = new_data_set("dataset")
+    xparam = ParamSpecBase("x", "numeric")
+    yparam = ParamSpecBase("y", "numeric")
+    zparam = ParamSpecBase("z", "numeric")
+    tparam = ParamSpecBase("t", "numeric")
+    idps = InterDependencies_(
+        dependencies={zparam: (xparam, yparam)},
+        inferences={tparam: (zparam,)},
+    )
+    dataset.set_interdependencies(idps)
+
+    num_samples = 20
+    # every (x, y) pair is measured twice making the index non unique
+    x_vals = np.repeat(np.arange(num_samples // 2, dtype=float), 2)
+    y_vals = np.repeat(np.arange(num_samples // 2, dtype=float), 2)
+
+    dataset.mark_started()
+
+    for i, (x, y) in enumerate(zip(x_vals, y_vals)):
+        dataset.add_results([{"x": x, "y": y, "z": x + y, "t": float(i)}])
     dataset.mark_completed()
     return dataset
 
@@ -846,7 +942,7 @@ def test_partally_overlapping_setpoint_xarray_export_two_params_partial(
     expected_size = (5, 4)
 
     # Each variable should be 2D and have matching coords
-    for _, da in xrds.data_vars.items():
+    for da in xrds.data_vars.values():
         assert len(da.dims) == 2
         for dim, size in zip(da.dims, expected_size):
             assert dim in xrds.coords
@@ -895,7 +991,7 @@ def test_export_to_xarray_non_unique_dependent_parameter(
     _assert_xarray_metadata_is_as_expected(ds, mock_dataset_nonunique)
 
     for array_name in ds.data_vars:
-        assert "snapshot" not in ds[array_name].attrs.keys()
+        assert "snapshot" not in ds[array_name].attrs
 
 
 def test_export_to_xarray_extra_metadata(mock_dataset: DataSet) -> None:
@@ -906,7 +1002,7 @@ def test_export_to_xarray_extra_metadata(mock_dataset: DataSet) -> None:
     _assert_xarray_metadata_is_as_expected(ds, mock_dataset)
 
     for array_name in ds.data_vars:
-        assert "snapshot" not in ds[array_name].attrs.keys()
+        assert "snapshot" not in ds[array_name].attrs
 
 
 def test_export_to_xarray_ds_dict_extra_metadata(mock_dataset: DataSet) -> None:
@@ -943,7 +1039,7 @@ def test_export_to_xarray_extra_metadata_can_be_stored(
     # dataset
     # export info is only set after the export so its not part of
     # the exported metadata so skip it here.
-    for key in mock_dataset.metadata.keys():
+    for key in mock_dataset.metadata:
         if key != "export_info":
             assert mock_dataset.metadata[key] == loaded_data.attrs[key]
     # check that the added metadata roundtrip correctly
@@ -1158,6 +1254,463 @@ def test_export_dataset_delayed_complex(
     assert loaded_ds.z.shape == (10, 11)
     assert_allclose(loaded_ds.z, expected_z)
     _assert_xarray_metadata_is_as_expected(loaded_ds, mock_dataset_numpy_complex)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("snapshot_in_group", [False, True])
+def test_export_netcdf_snapshot_in_group_round_trips(
+    tmp_path: Path,
+    mock_dataset_grid: DataSet,
+    chunked: bool,
+    snapshot_in_group: bool,
+    mocker: MockerFixture,
+) -> None:
+    write_spy = mocker.patch(
+        "qcodes.dataset.data_set.xarray_to_h5netcdf_with_complex_numbers",
+        side_effect=xarray_to_h5netcdf_with_complex_numbers,
+    )
+    snapshot = {"station": {"instruments": {"dac": {"value": 1.5, "unit": "\u03bcV"}}}}
+    mock_dataset_grid.add_snapshot(json.dumps(snapshot))
+    qcodes.config.dataset.export_netcdf_snapshot_in_group = snapshot_in_group
+    qcodes.config.dataset.export_chunked_export_of_large_files_enabled = chunked
+    qcodes.config.dataset.export_chunked_threshold = 0
+    mock_dataset_grid.export(export_type="netcdf", path=tmp_path, prefix="qcodes_")
+    file_path = mock_dataset_grid.export_info.export_paths["nc"]
+    if chunked:
+        # only the combined file should contain the snapshot
+        *row_calls, _ = write_spy.call_args_list
+        assert len(row_calls) == len(mock_dataset_grid)
+        assert all(call.args[0].attrs["snapshot"] == "null" for call in row_calls)
+
+    raw_attr = xr.load_dataset(file_path).attrs["snapshot"]
+    with h5netcdf.File(file_path, "r") as nc_file:
+        assert ("qcodes_metadata" in nc_file.groups) is snapshot_in_group
+    if snapshot_in_group:
+        assert json.loads(raw_attr) == {
+            "__qcodes_snapshot_location__": "qcodes_metadata/snapshot"
+        }
+    else:
+        assert raw_attr == mock_dataset_grid.snapshot_raw
+
+    assert snapshot_from_netcdf(file_path) == snapshot
+    loaded = load_from_netcdf(file_path)
+    assert loaded.snapshot == snapshot
+    reloaded_xr = loaded.to_xarray_dataset()
+    assert reloaded_xr.attrs["snapshot"] == mock_dataset_grid.snapshot_raw
+    assert list(reloaded_xr.data_vars) == ["z"]
+
+
+def test_export_netcdf_snapshot_in_group_without_snapshot(
+    tmp_path: Path, mock_dataset_grid: DataSet
+) -> None:
+    qcodes.config.dataset.export_netcdf_snapshot_in_group = True
+    mock_dataset_grid.export(export_type="netcdf", path=tmp_path, prefix="qcodes_")
+    file_path = mock_dataset_grid.export_info.export_paths["nc"]
+
+    with h5netcdf.File(file_path, "r") as nc_file:
+        assert "qcodes_metadata" not in nc_file.groups
+    assert xr.load_dataset(file_path).attrs["snapshot"] == "null"
+    assert snapshot_from_netcdf(file_path) is None
+    assert load_from_netcdf(file_path).snapshot is None
+
+
+@pytest.mark.parametrize("compression_level", [0, 9])
+def test_export_netcdf_snapshot_in_group_uses_compression_level(
+    tmp_path: Path, mock_dataset_grid: DataSet, compression_level: int
+) -> None:
+    mock_dataset_grid.add_snapshot(json.dumps({"station": {"value": 1}}))
+    qcodes.config.dataset.export_netcdf_snapshot_in_group = True
+    qcodes.config.dataset.export_netcdf_compression_level = compression_level
+    mock_dataset_grid.export(export_type="netcdf", path=tmp_path, prefix="qcodes_")
+    file_path = mock_dataset_grid.export_info.export_paths["nc"]
+
+    with h5netcdf.File(file_path, "r") as nc_file:
+        snapshot_var = nc_file.groups["qcodes_metadata"].variables["snapshot"]
+        if compression_level == 0:
+            assert snapshot_var.compression is None
+        else:
+            assert snapshot_var.compression == "gzip"
+            assert snapshot_var.compression_opts == compression_level
+    assert snapshot_from_netcdf(file_path) == {"station": {"value": 1}}
+
+
+@pytest.mark.parametrize(
+    ("snapshot_attr", "expected"),
+    [
+        (
+            '{"__qcodes_snapshot_location__": "qcodes_metadata/snapshot"}',
+            "qcodes_metadata/snapshot",
+        ),
+        ('{\n  "__qcodes_snapshot_location__": "a/b"\n}', "a/b"),
+        ('{"__qcodes_snapshot_location__": "a/b", "station": {}}', None),
+        ('{"__qcodes_snapshot_location__": 1}', None),
+        ('{"__qcodes_snapshot_location__": ', None),
+        ('{"station": {}}', None),
+        ("null", None),
+    ],
+)
+def test_snapshot_pointer_detection(snapshot_attr: str, expected: str | None) -> None:
+    assert _snapshot_pointer_location(snapshot_attr) == expected
+
+
+def test_deferred_cache_does_not_read_grouped_snapshot(
+    tmp_path: Path, mock_dataset_grid: DataSet, mocker: MockerFixture
+) -> None:
+    mock_dataset_grid.add_snapshot(json.dumps({"value": 1}))
+    qcodes.config.dataset.export_netcdf_snapshot_in_group = True
+    mock_dataset_grid.export(export_type="netcdf", path=tmp_path, prefix="qcodes_")
+    loaded = load_from_netcdf(mock_dataset_grid.export_info.export_paths["nc"])
+    read_spy = mocker.patch(
+        "qcodes.dataset.data_set_cache._resolve_netcdf_snapshot_raw",
+        side_effect=_resolve_netcdf_snapshot_raw,
+    )
+
+    assert "z" in loaded.cache.data()
+    read_spy.assert_not_called()
+    assert loaded.cache.to_xarray_dataset().attrs["snapshot"] == json.dumps(
+        {"value": 1}
+    )
+    read_spy.assert_called_once()
+
+
+@pytest.mark.parametrize("snapshot_in_group", [False, True])
+def test_export_rejects_unresolved_snapshot_pointer(
+    tmp_path: Path, snapshot_in_group: bool
+) -> None:
+    source = tmp_path / "source.nc"
+    xr_ds = xr.Dataset(
+        {"y": ("x", np.arange(3.0))},
+        coords={"x": np.arange(3)},
+        attrs={"snapshot": json.dumps({"value": 1})},
+    )
+    xarray_to_h5netcdf_with_complex_numbers(xr_ds, source, snapshot_in_group=True)
+    destination = tmp_path / "destination.nc"
+
+    with pytest.raises(ValueError, match="snapshot_from_netcdf"):
+        xarray_to_h5netcdf_with_complex_numbers(
+            xr.load_dataset(source), destination, snapshot_in_group=snapshot_in_group
+        )
+    assert not destination.exists()
+
+    reloaded = xr.load_dataset(source)
+    reloaded.attrs["snapshot"] = json.dumps(snapshot_from_netcdf(source))
+    xarray_to_h5netcdf_with_complex_numbers(
+        reloaded, destination, snapshot_in_group=snapshot_in_group
+    )
+    assert snapshot_from_netcdf(destination) == {"value": 1}
+
+
+def test_load_from_netcdf_with_missing_snapshot_group(
+    tmp_path: Path, mock_dataset_grid: DataSet, caplog: LogCaptureFixture
+) -> None:
+    mock_dataset_grid.add_snapshot(json.dumps({"value": 1}))
+    qcodes.config.dataset.export_netcdf_snapshot_in_group = True
+    mock_dataset_grid.export(export_type="netcdf", path=tmp_path, prefix="qcodes_")
+    file_path = mock_dataset_grid.export_info.export_paths["nc"]
+    # simulate a file where the snapshot group was never written
+    with h5netcdf.File(file_path, "r+") as nc_file:
+        nc_file.attrs["snapshot"] = json.dumps(
+            {"__qcodes_snapshot_location__": "missing/snapshot"}
+        )
+
+    with caplog.at_level(logging.WARNING):
+        loaded = load_from_netcdf(file_path)
+        assert snapshot_from_netcdf(file_path) is None
+    assert loaded.snapshot is None
+    assert "z" in loaded.cache.data()
+    assert "no such variable exists" in caplog.text
+
+
+def test_export_keeps_existing_file_if_snapshot_group_write_fails(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    xr_ds = xr.Dataset(
+        {"y": ("x", np.arange(3.0))},
+        coords={"x": np.arange(3)},
+        attrs={"snapshot": json.dumps({"value": 1})},
+    )
+    file_path = tmp_path / "existing.nc"
+    xarray_to_h5netcdf_with_complex_numbers(xr_ds, file_path, snapshot_in_group=True)
+    mocker.patch(
+        "qcodes.dataset.exporters.export_to_xarray._write_snapshot_to_group",
+        side_effect=OSError("disk full"),
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        xarray_to_h5netcdf_with_complex_numbers(
+            xr_ds.assign(y=xr_ds.y * 2), file_path, snapshot_in_group=True
+        )
+    assert list(tmp_path.iterdir()) == [file_path]
+    assert_allclose(xr.load_dataset(file_path).y, np.arange(3.0))
+    assert snapshot_from_netcdf(file_path) == {"value": 1}
+
+
+def test_export_leaves_no_file_if_snapshot_group_write_fails(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    mocker.patch(
+        "qcodes.dataset.exporters.export_to_xarray._write_snapshot_to_group",
+        side_effect=OSError("disk full"),
+    )
+    xr_ds = xr.Dataset(
+        {"y": ("x", np.arange(3.0))},
+        coords={"x": np.arange(3)},
+        attrs={"snapshot": json.dumps({"value": 1})},
+    )
+    file_path = tmp_path / "failed.nc"
+
+    with pytest.raises(OSError, match="disk full"):
+        xarray_to_h5netcdf_with_complex_numbers(
+            xr_ds, file_path, snapshot_in_group=True
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def _grouped_snapshot_dataset(value: int) -> xr.Dataset:
+    return xr.Dataset(
+        {"y": ("x", np.arange(3.0) * value)},
+        coords={"x": np.arange(3)},
+        attrs={"snapshot": json.dumps({"value": value})},
+    )
+
+
+def test_export_snapshot_in_group_replaces_symlink_target(tmp_path: Path) -> None:
+    target = tmp_path / "target.nc"
+    link = tmp_path / "link.nc"
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(1), target, snapshot_in_group=True
+    )
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("Creating symlinks is not permitted on this system")
+
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(2), link, snapshot_in_group=True
+    )
+    assert link.is_symlink()
+    assert snapshot_from_netcdf(target) == {"value": 2}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["link.nc", "target.nc"]
+
+
+def test_export_snapshot_in_group_expands_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(1), "~/out.nc", snapshot_in_group=True
+    )
+    assert [p.name for p in tmp_path.iterdir()] == ["out.nc"]
+    assert snapshot_from_netcdf(tmp_path / "out.nc") == {"value": 1}
+
+
+def test_failed_grouped_export_keeps_file_created_concurrently(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    file_path = tmp_path / "shared.nc"
+
+    def other_writer_wins(*args: object, **kwargs: object) -> None:
+        # simulate another export creating the destination meanwhile
+        xarray_to_h5netcdf_with_complex_numbers(_grouped_snapshot_dataset(2), file_path)
+        raise OSError("disk full")
+
+    mocker.patch(
+        "qcodes.dataset.exporters.export_to_xarray._write_snapshot_to_group",
+        side_effect=other_writer_wins,
+    )
+    with pytest.raises(OSError, match="disk full"):
+        xarray_to_h5netcdf_with_complex_numbers(
+            _grouped_snapshot_dataset(1), file_path, snapshot_in_group=True
+        )
+    assert [p.name for p in tmp_path.iterdir()] == ["shared.nc"]
+    assert snapshot_from_netcdf(file_path) == {"value": 2}
+
+
+def test_grouped_export_keeps_permissions_of_file_created_concurrently(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    file_path = tmp_path / "shared.nc"
+
+    def other_writer_creates(*args: Any, **kwargs: Any) -> None:
+        # simulate another export creating a restricted destination meanwhile
+        xarray_to_h5netcdf_with_complex_numbers(_grouped_snapshot_dataset(2), file_path)
+        file_path.chmod(0o600)
+        _write_snapshot_to_group(*args, **kwargs)
+
+    mocker.patch(
+        "qcodes.dataset.exporters.export_to_xarray._write_snapshot_to_group",
+        side_effect=other_writer_creates,
+    )
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(1), file_path, snapshot_in_group=True
+    )
+    assert [p.name for p in tmp_path.iterdir()] == ["shared.nc"]
+    assert snapshot_from_netcdf(file_path) == {"value": 1}
+    if os.name != "nt":
+        assert file_path.stat().st_mode & 0o777 == 0o600
+
+
+def _no_hard_links(*args: object, **kwargs: object) -> None:
+    raise OSError(errno.EPERM, "hard links are not supported")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize("replaces_existing", [False, True])
+def test_grouped_export_stages_data_owner_only(
+    tmp_path: Path, mocker: MockerFixture, replaces_existing: bool
+) -> None:
+    file_path = tmp_path / "out.nc"
+    if replaces_existing:
+        xarray_to_h5netcdf_with_complex_numbers(_grouped_snapshot_dataset(1), file_path)
+    staged_modes: list[int] = []
+    create_spy = mocker.patch(
+        "qcodes.dataset.exporters.export_to_xarray.os.open", wraps=os.open
+    )
+
+    def record_mode(path: Path, *args: Any, **kwargs: Any) -> None:
+        # the data has been written to the staged file at this point
+        staged_modes.append(Path(path).stat().st_mode & 0o777)
+        _write_snapshot_to_group(path, *args, **kwargs)
+
+    mocker.patch(
+        "qcodes.dataset.exporters.export_to_xarray._write_snapshot_to_group",
+        side_effect=record_mode,
+    )
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(2), file_path, snapshot_in_group=True
+    )
+    staged_creations = [
+        call for call in create_spy.call_args_list if ".qcodes-" in str(call.args[0])
+    ]
+    assert [call.args[2] for call in staged_creations] == [0o600]
+    assert staged_modes == [0o600]
+    assert snapshot_from_netcdf(file_path) == {"value": 2}
+
+
+def test_grouped_export_does_not_chmod_destination_replaced_after_commit(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    file_path = tmp_path / "shared.nc"
+    real_link = os.link
+
+    def link_then_other_writer_replaces(src: Any, dst: Any) -> None:
+        real_link(src, dst)
+        # another export replaces the destination with a private file
+        other = tmp_path / "other.nc"
+        xarray_to_h5netcdf_with_complex_numbers(_grouped_snapshot_dataset(2), other)
+        other.chmod(0o600)
+        os.replace(other, dst)
+
+    mocker.patch(
+        "qcodes.dataset.exporters.export_to_xarray.os.link",
+        link_then_other_writer_replaces,
+    )
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(1), file_path, snapshot_in_group=True
+    )
+    assert [p.name for p in tmp_path.iterdir()] == ["shared.nc"]
+    assert snapshot_from_netcdf(file_path) == {"value": 2}
+    if os.name != "nt":
+        assert file_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_grouped_export_without_hard_links_keeps_concurrent_permissions(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    file_path = tmp_path / "shared.nc"
+    mocker.patch("qcodes.dataset.exporters.export_to_xarray.os.link", _no_hard_links)
+
+    def other_writer_creates(*args: Any, **kwargs: Any) -> None:
+        # simulate another export creating a restricted destination meanwhile
+        xarray_to_h5netcdf_with_complex_numbers(_grouped_snapshot_dataset(2), file_path)
+        file_path.chmod(0o600)
+        _write_snapshot_to_group(*args, **kwargs)
+
+    mocker.patch(
+        "qcodes.dataset.exporters.export_to_xarray._write_snapshot_to_group",
+        side_effect=other_writer_creates,
+    )
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(1), file_path, snapshot_in_group=True
+    )
+    assert [p.name for p in tmp_path.iterdir()] == ["shared.nc"]
+    assert snapshot_from_netcdf(file_path) == {"value": 1}
+    if os.name != "nt":
+        assert file_path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_grouped_export_of_new_file_gets_default_permissions(
+    tmp_path: Path, mocker: MockerFixture, hard_links: bool
+) -> None:
+    if not hard_links:
+        mocker.patch(
+            "qcodes.dataset.exporters.export_to_xarray.os.link", _no_hard_links
+        )
+    reference = tmp_path / "reference.nc"
+    xarray_to_h5netcdf_with_complex_numbers(_grouped_snapshot_dataset(1), reference)
+    file_path = tmp_path / "new.nc"
+
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(1), file_path, snapshot_in_group=True
+    )
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new.nc", "reference.nc"]
+    assert file_path.stat().st_mode == reference.stat().st_mode
+    assert snapshot_from_netcdf(file_path) == {"value": 1}
+
+
+def test_load_from_netcdf_expands_user(
+    tmp_path: Path,
+    mock_dataset_grid: DataSet,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_dataset_grid.add_snapshot(json.dumps({"value": 1}))
+    qcodes.config.dataset.export_netcdf_snapshot_in_group = True
+    mock_dataset_grid.export(export_type="netcdf", path=tmp_path, prefix="qcodes_")
+    file_name = Path(mock_dataset_grid.export_info.export_paths["nc"]).name
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    loaded = load_from_netcdf(f"~/{file_name}")
+    assert loaded.snapshot == {"value": 1}
+    assert "z" in loaded.cache.data()
+    assert loaded.export_info.export_paths["nc"] == str(tmp_path / file_name)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_export_snapshot_in_group_preserves_permissions(tmp_path: Path) -> None:
+    file_path = tmp_path / "restricted.nc"
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(1), file_path, snapshot_in_group=True
+    )
+    file_path.chmod(0o600)
+
+    xarray_to_h5netcdf_with_complex_numbers(
+        _grouped_snapshot_dataset(2), file_path, snapshot_in_group=True
+    )
+    assert file_path.stat().st_mode & 0o777 == 0o600
+    assert snapshot_from_netcdf(file_path) == {"value": 2}
+
+
+def test_export_netcdf_snapshot_in_group_falls_back_on_name_clash(
+    tmp_path: Path, caplog: LogCaptureFixture
+) -> None:
+    snapshot = {"value": 1}
+    xr_ds = xr.Dataset(
+        {"qcodes_metadata": ("x", np.arange(3.0))},
+        coords={"x": np.arange(3)},
+        attrs={"snapshot": json.dumps(snapshot)},
+    )
+    file_path = tmp_path / "clash.nc"
+    with caplog.at_level(logging.WARNING):
+        xarray_to_h5netcdf_with_complex_numbers(
+            xr_ds, file_path, snapshot_in_group=True
+        )
+
+    assert "Cannot store the snapshot in the 'qcodes_metadata' group" in caplog.text
+    assert json.loads(xr.load_dataset(file_path).attrs["snapshot"]) == snapshot
+    assert snapshot_from_netcdf(file_path) == snapshot
 
 
 def test_export_non_grid_dataset_xarray(mock_dataset_non_grid: DataSet) -> None:
@@ -1442,6 +1995,115 @@ def _assert_xarray_metadata_is_as_expected(
     )
 
 
+def _assert_timestamp_str_matches_raw(
+    timestamp_str: object, raw_timestamp: float
+) -> None:
+    """
+    Assert that an exported timestamp string is timezone aware and describes the
+    same instant as the raw (POSIX) timestamp it was generated from.
+    """
+    assert isinstance(timestamp_str, str)
+    # parsing with an explicit ``%z`` fails unless the string carries a UTC offset
+    parsed = datetime.datetime.strptime(timestamp_str, "%Y-%m-%d %H:%M:%S%z")
+    assert parsed.tzinfo is not None
+    expected_offset = (
+        datetime.datetime.fromtimestamp(raw_timestamp, tz=datetime.UTC)
+        .astimezone()
+        .utcoffset()
+    )
+    assert parsed.utcoffset() == expected_offset
+    # the exported string is truncated to whole seconds
+    assert 0 <= raw_timestamp - parsed.timestamp() < 1
+
+
+def test_export_to_xarray_timestamps_are_timezone_aware(
+    mock_dataset: DataSet,
+) -> None:
+    run_timestamp_raw = mock_dataset.run_timestamp_raw
+    completed_timestamp_raw = mock_dataset.completed_timestamp_raw
+    assert run_timestamp_raw is not None
+    assert completed_timestamp_raw is not None
+
+    xr_ds = mock_dataset.to_xarray_dataset()
+
+    _assert_timestamp_str_matches_raw(xr_ds.attrs["run_timestamp"], run_timestamp_raw)
+    _assert_timestamp_str_matches_raw(
+        xr_ds.attrs["completed_timestamp"], completed_timestamp_raw
+    )
+    assert xr_ds.attrs["run_timestamp_raw"] == run_timestamp_raw
+    assert xr_ds.attrs["completed_timestamp_raw"] == completed_timestamp_raw
+
+
+def test_export_to_xarray_dataset_dict_timestamps_are_timezone_aware(
+    mock_dataset: DataSet,
+) -> None:
+    run_timestamp_raw = mock_dataset.run_timestamp_raw
+    completed_timestamp_raw = mock_dataset.completed_timestamp_raw
+    assert run_timestamp_raw is not None
+    assert completed_timestamp_raw is not None
+
+    xr_dss = mock_dataset.to_xarray_dataset_dict()
+
+    for xr_ds in xr_dss.values():
+        _assert_timestamp_str_matches_raw(
+            xr_ds.attrs["run_timestamp"], run_timestamp_raw
+        )
+        _assert_timestamp_str_matches_raw(
+            xr_ds.attrs["completed_timestamp"], completed_timestamp_raw
+        )
+
+
+def test_export_netcdf_timestamps_are_timezone_aware(
+    tmp_path_factory: TempPathFactory, mock_dataset: DataSet
+) -> None:
+    run_timestamp_raw = mock_dataset.run_timestamp_raw
+    completed_timestamp_raw = mock_dataset.completed_timestamp_raw
+    assert run_timestamp_raw is not None
+    assert completed_timestamp_raw is not None
+
+    path = str(tmp_path_factory.mktemp("export_netcdf_timestamps"))
+    mock_dataset.export(export_type="netcdf", path=path, prefix="qcodes_")
+    file_path = os.path.join(
+        path, f"qcodes_{mock_dataset.captured_run_id}_{mock_dataset.guid}.nc"
+    )
+
+    loaded_ds = xr.open_dataset(file_path)
+    _assert_timestamp_str_matches_raw(
+        loaded_ds.attrs["run_timestamp"], run_timestamp_raw
+    )
+    _assert_timestamp_str_matches_raw(
+        loaded_ds.attrs["completed_timestamp"], completed_timestamp_raw
+    )
+
+    reloaded_dataset = load_from_netcdf(file_path)
+    assert reloaded_dataset.run_timestamp_raw == run_timestamp_raw
+    assert reloaded_dataset.completed_timestamp_raw == completed_timestamp_raw
+    assert reloaded_dataset.run_timestamp() == mock_dataset.run_timestamp()
+    assert reloaded_dataset.completed_timestamp() == mock_dataset.completed_timestamp()
+
+
+def test_export_to_xarray_timestamps_of_incomplete_dataset(
+    experiment: Experiment,
+) -> None:
+    dataset = new_data_set("dataset")
+    xparam = ParamSpecBase("x", "numeric")
+    yparam = ParamSpecBase("y", "numeric")
+    idps = InterDependencies_(dependencies={yparam: (xparam,)})
+    dataset.set_interdependencies(idps)
+    dataset.mark_started()
+    dataset.add_results([{"x": 0, "y": 1}])
+
+    run_timestamp_raw = dataset.run_timestamp_raw
+    assert run_timestamp_raw is not None
+    assert dataset.completed_timestamp_raw is None
+
+    xr_ds = dataset.to_xarray_dataset()
+
+    _assert_timestamp_str_matches_raw(xr_ds.attrs["run_timestamp"], run_timestamp_raw)
+    assert xr_ds.attrs["completed_timestamp"] == ""
+    assert xr_ds.attrs["completed_timestamp_raw"] == -1
+
+
 def test_multi_index_options_grid(mock_dataset_grid: DataSet) -> None:
     assert mock_dataset_grid.description.shapes is None
 
@@ -1476,6 +2138,147 @@ def test_multi_index_options_grid_with_shape(
         use_multi_index="always"
     )
     assert xds_always.sizes == {"multi_index": 50}
+
+
+def test_export_to_xarray_dataset_permuted_grid(experiment: Experiment) -> None:
+    dataset = new_data_set("permuted_grid")
+    xparam = ParamSpecBase("x", "numeric")
+    yparam = ParamSpecBase("y", "numeric")
+    signalparam = ParamSpecBase("signal", "numeric")
+    idps = InterDependencies_(dependencies={signalparam: (xparam, yparam)})
+    dataset.set_interdependencies(idps, shapes={"signal": (3, 3)})
+
+    x_values = np.array([[1, 0, 2], [1, 1, 2], [0, 2, 0]])
+    y_values = np.array([[0, 0, 0], [1, 2, 1], [1, 2, 2]])
+
+    dataset.mark_started()
+    for x, y in zip(x_values.ravel(), y_values.ravel()):
+        dataset.add_results([{"x": x, "y": y, "signal": 10 * x + y}])
+    dataset.mark_completed()
+
+    xarray_dataset = dataset.to_xarray_dataset()
+
+    assert_array_equal(xarray_dataset.coords["x"], [1, 0, 2])
+    assert_array_equal(xarray_dataset.coords["y"], [0, 1, 2])
+    assert_array_equal(
+        xarray_dataset["signal"],
+        np.array([[10, 11, 12], [0, 1, 2], [20, 21, 22]]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        (
+            {
+                "signal": np.arange(4),
+                "x": np.array([0, 0, 1, 1]),
+                "y": np.array([0, 1, 0, 1]),
+            },
+            "has shape .* but has 2 dependencies",
+        ),
+        (
+            {
+                "signal": np.arange(4).reshape(2, 2),
+                "x": np.array([0, 0, 1]),
+                "y": np.array([[0, 1], [0, 1]]),
+            },
+            "Dependency 'x' contains 3 values, but 4 were expected",
+        ),
+        (
+            {
+                "signal": np.arange(4).reshape(2, 2),
+                "x": np.array([[0, 1], [2, 3]]),
+                "y": np.array([[0, 1], [0, 1]]),
+            },
+            "Dependency 'x' does not define an axis of length 2",
+        ),
+        (
+            {
+                "signal": np.arange(4).reshape(2, 2),
+                "x": np.array([[0, 0], [1, 1]]),
+                "y": np.array([[0, 0], [1, 1]]),
+            },
+            "do not form a complete Cartesian grid",
+        ),
+        (
+            {
+                "signal": np.arange(4).reshape(2, 2),
+                "x": np.array([[0, 0], [1, 1]]),
+                "y": np.array([[0, 1], [0, 1]]),
+                "inferred": np.arange(3),
+            },
+            "Parameter contains 3 values, but 4 were expected",
+        ),
+    ],
+)
+def test_xarray_data_set_direct_rejects_invalid_grid(
+    direct_export_dataset: DataSet,
+    data: dict[str, np.ndarray],
+    error: str,
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        _xarray_data_set_direct(direct_export_dataset, "signal", data)
+
+
+def test_xarray_data_set_direct_skips_missing_inferred_data(
+    direct_export_dataset: DataSet,
+) -> None:
+    data = {
+        "signal": np.arange(4).reshape(2, 2),
+        "x": np.array([[0, 0], [1, 1]]),
+        "y": np.array([[0, 1], [0, 1]]),
+    }
+
+    xarray_dataset = _xarray_data_set_direct(direct_export_dataset, "signal", data)
+
+    assert set(xarray_dataset.coords) == {"x", "y"}
+    assert set(xarray_dataset.data_vars) == {"signal"}
+
+
+@pytest.mark.parametrize("shape", [(), (1,), (4,), (2, 2)])
+@pytest.mark.parametrize("include_inferred", [True, False])
+def test_xarray_data_set_direct_without_dependencies(
+    independent_export_dataset: DataSet,
+    shape: tuple[int, ...],
+    include_inferred: bool,
+) -> None:
+    signal = np.arange(np.prod(shape, dtype=int)).reshape(shape)
+    data = {"signal": signal}
+    if include_inferred:
+        data["inferred"] = (signal + 10).ravel()
+
+    xarray_dataset = _xarray_data_set_direct(independent_export_dataset, "signal", data)
+
+    dimensions = tuple(f"signal_dim_{axis}" for axis in range(len(shape)))
+    assert set(xarray_dataset.coords) == set()
+    assert xarray_dataset["signal"].dims == dimensions
+    assert xarray_dataset["signal"].shape == shape
+    assert_array_equal(xarray_dataset["signal"].values, signal)
+    if include_inferred:
+        assert set(xarray_dataset.data_vars) == {"signal", "inferred"}
+        assert xarray_dataset["inferred"].dims == dimensions
+        assert xarray_dataset["inferred"].shape == shape
+        assert_array_equal(xarray_dataset["inferred"].values, signal + 10)
+    else:
+        assert set(xarray_dataset.data_vars) == {"signal"}
+
+
+@pytest.mark.parametrize("inferred_size", [0, 3, 5])
+def test_xarray_data_set_direct_without_dependencies_rejects_invalid_inferred_size(
+    independent_export_dataset: DataSet,
+    inferred_size: int,
+) -> None:
+    data = {
+        "signal": np.arange(4).reshape(2, 2),
+        "inferred": np.arange(inferred_size),
+    }
+
+    with pytest.raises(
+        ValueError,
+        match=f"^Parameter contains {inferred_size} values, but 4 were expected$",
+    ):
+        _xarray_data_set_direct(independent_export_dataset, "signal", data)
 
 
 def test_multi_index_options_incomplete_grid(
@@ -1536,6 +2339,34 @@ def test_multi_index_options_non_grid(mock_dataset_non_grid: DataSet) -> None:
 
     xds_always = mock_dataset_non_grid.to_xarray_dataset(use_multi_index="always")
     assert xds_always.sizes == {"multi_index": 50}
+
+
+@pytest.mark.parametrize("use_multi_index", ["auto", "always"])
+def test_multi_index_export_with_inferred_parameter(
+    mock_dataset_non_grid_inferred: DataSet, use_multi_index: str
+) -> None:
+    """Inferred parameters must export correctly when a MultiIndex dim is used."""
+    xds = mock_dataset_non_grid_inferred.to_xarray_dataset(
+        use_multi_index=use_multi_index  # pyright: ignore[reportArgumentType]
+    )
+
+    assert xds.sizes == {"multi_index": 50}
+    assert "t" in xds.data_vars
+    assert xds["t"].dims == ("multi_index",)
+    np.testing.assert_array_equal(xds["t"].values, np.arange(50, dtype=float))
+
+
+def test_non_unique_multi_index_export_with_inferred_parameter(
+    mock_dataset_non_unique_index_inferred: DataSet,
+) -> None:
+    """A non unique MultiIndex must not break export of inferred parameters."""
+    xds = mock_dataset_non_unique_index_inferred.to_xarray_dataset()
+
+    assert "t" in xds.data_vars
+    assert xds["t"].dims == xds["z"].dims
+    np.testing.assert_array_equal(
+        np.asarray(xds["t"].values).ravel(), np.arange(20, dtype=float)
+    )
 
 
 def test_multi_index_wrong_option(mock_dataset_non_grid: DataSet) -> None:
@@ -2328,3 +3159,274 @@ def test_incomplete_measurement_with_shared_setpoint(
     assert "signal_1d" in xr_ds.data_vars
     assert "signal_2d" in xr_ds.data_vars
     assert "x" in xr_ds.coords
+
+
+def test_netcdf_compression_encoding_helper() -> None:
+    """Compression is applied per variable with shuffle disabled for complex data."""
+    ds = xr.Dataset(
+        {
+            "real": (("x", "y"), np.zeros((100, 7))),
+            "complex": (("x", "y"), np.zeros((100, 7), dtype=np.complex128)),
+            "text": ("x", np.array(["a"] * 100, dtype=object)),
+            "scalar": ((), 1.0),
+        },
+        coords={"x": np.arange(100.0), "y": np.arange(7.0)},
+    )
+    encoding = _netcdf_compression_encoding(ds, complevel=4)
+
+    # object/string variables cannot be compressed and are left out
+    assert "text" not in encoding
+    assert set(encoding) == {"real", "complex", "scalar", "x", "y"}
+
+    assert encoding["real"] == {
+        "zlib": True,
+        "complevel": 4,
+        "shuffle": True,
+        "chunksizes": (100, 7),
+    }
+    # shuffle destroys the byte layout of the complex compound type
+    assert encoding["complex"]["shuffle"] is False
+    assert encoding["complex"]["chunksizes"] == (100, 7)
+    # scalars cannot be chunked
+    assert "chunksizes" not in encoding["scalar"]
+
+
+def test_netcdf_compression_encoding_chunks_are_capped_to_target_size() -> None:
+    """The leading dimension is sized to give chunks of about the target size."""
+    n_columns = 128
+    ds = xr.Dataset({"z": (("x", "y"), np.zeros((10000, n_columns)))})
+    encoding = _netcdf_compression_encoding(ds, complevel=4)
+
+    chunksizes = encoding["z"]["chunksizes"]
+    assert chunksizes[1] == n_columns
+    assert chunksizes[0] * n_columns * 8 <= _TARGET_CHUNK_SIZE_BYTES
+    assert (chunksizes[0] + 1) * n_columns * 8 > _TARGET_CHUNK_SIZE_BYTES
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected_chunks"),
+    [
+        # a single row is larger than the target so the row itself is split
+        ((10, 1_000_000), (1, _TARGET_CHUNK_SIZE_BYTES // 8)),
+        # the two trailing dimensions are larger than the target together
+        ((3, 4, 1024**2 // 8), (1, 4, 1024**2 // 8)),
+        ((3, 8, 1024**2), (1, 1, 1024**2 // 2)),
+    ],
+)
+def test_netcdf_compression_encoding_chunks_split_large_rows(
+    shape: tuple[int, ...], expected_chunks: tuple[int, ...]
+) -> None:
+    """Rows larger than the target are split so chunks never exceed the target."""
+    # broadcast_to avoids allocating the full (large) array
+    data = np.broadcast_to(np.zeros(1), shape)
+    dims = tuple(f"d{i}" for i in range(len(shape)))
+    ds = xr.Dataset({"z": (dims, data)})
+    encoding = _netcdf_compression_encoding(ds, complevel=4)
+
+    chunksizes = encoding["z"]["chunksizes"]
+    assert chunksizes == expected_chunks
+    assert prod(chunksizes) * 8 <= _TARGET_CHUNK_SIZE_BYTES
+
+
+@pytest.mark.parametrize("complevel", [0, 4])
+def test_export_netcdf_compression_config(
+    tmp_path_factory: TempPathFactory, mock_dataset_grid: DataSet, complevel: int
+) -> None:
+    """The compression level from the config is applied to the exported file."""
+    h5py = pytest.importorskip("h5py")
+    tmp_path = tmp_path_factory.mktemp("export_netcdf_compression")
+    qcodes.config.dataset.export_netcdf_compression_level = complevel
+
+    mock_dataset_grid.export(export_type="netcdf", path=tmp_path, prefix="qcodes_")
+    file_path = mock_dataset_grid.export_info.export_paths["nc"]
+
+    with h5py.File(file_path, "r") as file:
+        z = file["z"]
+        if complevel == 0:
+            assert z.compression is None
+        else:
+            assert z.compression == "gzip"
+            assert z.compression_opts == complevel
+            assert z.shuffle is True
+            assert z.chunks == (10, 5)
+
+    loaded_ds = xr.load_dataset(file_path, engine="h5netcdf")
+    assert_allclose(loaded_ds.z, mock_dataset_grid.to_xarray_dataset().z)
+
+
+def test_rechunk_to_match_encoding_uses_per_variable_chunks() -> None:
+    """Variables sharing dimensions in a different order keep their own chunks."""
+    ds = xr.Dataset(
+        {
+            "a": (("x", "y"), np.zeros((20, 30))),
+            "b": (("y", "x"), np.zeros((30, 20))),
+            "in_memory": (("x",), np.zeros(20)),
+        }
+    )
+    ds = ds.assign(a=ds.a.chunk({"x": 1, "y": 1}), b=ds.b.chunk({"x": 1, "y": 1}))
+    encoding = {
+        "a": {"chunksizes": (2, 30)},
+        "b": {"chunksizes": (3, 20)},
+        "in_memory": {"chunksizes": (5,)},
+    }
+
+    rechunked = _rechunk_to_match_encoding(ds, encoding)
+
+    assert rechunked.a.data.chunksize == (2, 30)
+    assert rechunked.b.data.chunksize == (3, 20)
+    assert isinstance(rechunked.in_memory.data, np.ndarray)
+    # the input dataset is not modified
+    assert ds.a.data.chunksize == (1, 1)
+
+
+def test_export_netcdf_level_0_clears_inherited_compression(tmp_path: Path) -> None:
+    """Re-exporting a loaded compressed file with level 0 writes it uncompressed."""
+    h5py = pytest.importorskip("h5py")
+    rng = np.random.default_rng(0)
+    original = xr.Dataset({"z": (("x",), np.round(rng.normal(size=1000), 2))})
+    compressed_path = tmp_path / "compressed.nc"
+    xarray_to_h5netcdf_with_complex_numbers(
+        original, compressed_path, compression_level=4
+    )
+    loaded = xr.load_dataset(compressed_path, engine="h5netcdf")
+    assert loaded.z.encoding["zlib"] is True
+
+    uncompressed_path = tmp_path / "uncompressed.nc"
+    xarray_to_h5netcdf_with_complex_numbers(
+        loaded, uncompressed_path, compression_level=0
+    )
+
+    with h5py.File(uncompressed_path, "r") as file:
+        assert file["z"].compression is None
+        assert file["z"].chunks is None
+    # the encoding of the input dataset is left untouched
+    assert loaded.z.encoding["zlib"] is True
+    xr.testing.assert_equal(
+        xr.load_dataset(uncompressed_path, engine="h5netcdf"), original
+    )
+
+
+def test_export_netcdf_compression_preserves_inherited_encoding(
+    tmp_path: Path,
+) -> None:
+    """Enabling compression keeps packing and fill value settings of a variable."""
+    h5py = pytest.importorskip("h5py")
+    original = xr.Dataset({"z": (("x",), np.array([0.0, 0.5, np.nan, 1.5]))})
+    original.z.encoding = {"dtype": "int16", "scale_factor": 0.5, "_FillValue": -1}
+    packed_path = tmp_path / "packed.nc"
+    xarray_to_h5netcdf_with_complex_numbers(original, packed_path, compression_level=0)
+    loaded = xr.load_dataset(packed_path, engine="h5netcdf")
+    loaded_encoding = dict(loaded.z.encoding)
+
+    compressed_path = tmp_path / "compressed.nc"
+    xarray_to_h5netcdf_with_complex_numbers(
+        loaded, compressed_path, compression_level=4
+    )
+
+    with h5py.File(compressed_path, "r") as file:
+        z = file["z"]
+        assert z.compression == "gzip"
+        assert z.dtype == np.int16
+        assert z.attrs["scale_factor"] == 0.5
+        assert z.attrs["_FillValue"] == -1
+    # the encoding of the input dataset is left untouched
+    assert loaded.z.encoding == loaded_encoding
+    xr.testing.assert_identical(
+        xr.load_dataset(compressed_path, engine="h5netcdf").z, loaded.z
+    )
+
+
+def test_export_netcdf_compression_of_chunked_export(
+    tmp_path_factory: TempPathFactory, experiment: Experiment
+) -> None:
+    """The file combined from the temporary per row files gets the target chunks."""
+    h5py = pytest.importorskip("h5py")
+    dataset = new_data_set("chunked")
+    xparam = ParamSpecBase("x", "numeric")
+    yparam = ParamSpecBase("y", "array")
+    zparam = ParamSpecBase("z", "array")
+    dataset.set_interdependencies(
+        InterDependencies_(dependencies={zparam: (xparam, yparam)})
+    )
+    n_rows, n_points = 50, 2000
+    y_values = np.arange(n_points, dtype=float)
+    dataset.mark_started()
+    for x in range(n_rows):
+        dataset.add_results([{"x": x, "y": y_values, "z": x + y_values}])
+    dataset.mark_completed()
+
+    tmp_path = tmp_path_factory.mktemp("export_netcdf_compression_chunked")
+    qcodes.config.dataset.export_netcdf_compression_level = 4
+    qcodes.config.dataset.export_chunked_threshold = 0
+    qcodes.config.dataset.export_chunked_export_of_large_files_enabled = True
+
+    dataset.export(export_type="netcdf", path=tmp_path, prefix="qcodes_")
+    file_path = dataset.export_info.export_paths["nc"]
+
+    with h5py.File(file_path, "r") as file:
+        z = file["z"]
+        assert z.compression == "gzip"
+        # the whole variable is below the target size so it is a single chunk
+        assert z.chunks == (n_rows, n_points)
+
+    loaded_ds = xr.load_dataset(file_path, engine="h5netcdf")
+    assert_array_equal(loaded_ds.z, dataset.to_xarray_dataset().z)
+
+
+def test_export_netcdf_compression_of_complex_data(
+    tmp_path_factory: TempPathFactory, mock_dataset_numpy_complex: DataSet
+) -> None:
+    """Complex data is compressed but not shuffled and round trips exactly."""
+    h5py = pytest.importorskip("h5py")
+    tmp_path = tmp_path_factory.mktemp("export_netcdf_compression_complex")
+    qcodes.config.dataset.export_netcdf_compression_level = 4
+
+    mock_dataset_numpy_complex.export(
+        export_type="netcdf", path=tmp_path, prefix="qcodes_"
+    )
+    file_path = mock_dataset_numpy_complex.export_info.export_paths["nc"]
+
+    with h5py.File(file_path, "r") as file:
+        z = file["z"]
+        assert z.compression == "gzip"
+        assert z.shuffle is False
+
+    original = mock_dataset_numpy_complex.to_xarray_dataset()
+    loaded_ds = xr.load_dataset(file_path, engine="h5netcdf")
+    assert_array_equal(loaded_ds.z, original.z)
+
+
+def test_export_netcdf_compression_reduces_file_size(
+    tmp_path_factory: TempPathFactory, experiment: Experiment
+) -> None:
+    """Compression gives a significantly smaller file for realistic data."""
+    dataset = new_data_set("compressible")
+    xparam = ParamSpecBase("x", "numeric")
+    yparam = ParamSpecBase("y", "numeric")
+    zparam = ParamSpecBase("z", "numeric")
+    dataset.set_interdependencies(
+        InterDependencies_(dependencies={zparam: (xparam, yparam)})
+    )
+    dataset.mark_started()
+    y_values = np.linspace(-1, 1, 200)
+    for i in range(100):
+        # quantized as a real instrument would return it
+        z_values = np.round(np.sin(i / 10) * np.exp(-(y_values**2)) * 32767) / 32767
+        dataset.add_results(
+            [{"x": i, "y": y, "z": z} for y, z in zip(y_values, z_values, strict=True)]
+        )
+    dataset.mark_completed()
+
+    sizes = {}
+    for complevel in (0, 4):
+        qcodes.config.dataset.export_netcdf_compression_level = complevel
+        path = tmp_path_factory.mktemp(f"compression_size_{complevel}")
+        dataset.export(export_type="netcdf", path=path, prefix="qcodes_")
+        sizes[complevel] = Path(dataset.export_info.export_paths["nc"]).stat().st_size
+
+    assert sizes[4] < sizes[0] / 1.3
+
+    loaded_ds = xr.load_dataset(
+        dataset.export_info.export_paths["nc"], engine="h5netcdf"
+    )
+    assert_array_equal(loaded_ds.z, dataset.to_xarray_dataset().z)

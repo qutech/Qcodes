@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Iterable, Iterator, MutableSequence, Sequence
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Generic, Self, cast, overload
 
 from typing_extensions import TypeVar
 
-from qcodes.metadatable import MetadatableWithName
+from qcodes.metadatable import MetadatableWithName, normalize_snapshot_update
 from qcodes.parameters import (
     ArrayParameter,
     MultiChannelInstrumentParameter,
@@ -21,7 +22,9 @@ from qcodes.validators import Validator
 from .instrument_base import InstrumentBase
 
 if TYPE_CHECKING:
-    from typing import Self, Unpack
+    from typing import Unpack
+
+    from qcodes.metadatable import SnapshotUpdate
 
     from .instrument_base import InstrumentBaseKWArgs
 
@@ -93,6 +96,31 @@ class InstrumentModule(InstrumentBase, Generic[_TIB_co]):
         name_parts.append(self.short_name)
         return name_parts
 
+    @cached_property
+    def _has_static_name(self) -> bool:
+        cls = type(self)
+        return (
+            cls.name_parts is InstrumentModule.name_parts
+            and cls.short_name is InstrumentBase.short_name
+            and getattr(self._parent, "_has_static_name", False) is True
+        )
+
+    @property
+    def _logger_name_parts(self) -> list[str]:
+        # The key is looked up on the parent each time, since it is only
+        # registered after this module was created. A module that is not added
+        # as an individual submodule, such as a channel that only exists in a
+        # channel list, has no key and falls back to its own name.
+        key = next(
+            (
+                key
+                for key, submodule in self._parent.submodules.items()
+                if submodule is self
+            ),
+            self.short_name,
+        )
+        return [*self._parent._logger_name_parts, key]
+
 
 class InstrumentChannel(InstrumentModule[_TIB_co], Generic[_TIB_co]):
     pass
@@ -160,13 +188,13 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
         if not isinstance(chan_type, type) or not issubclass(
             chan_type, InstrumentModule
         ):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004
                 "ChannelTuple can only hold instances of type InstrumentModule"
             )
         if not isinstance(multichan_paramclass, type) or not issubclass(
             multichan_paramclass, MultiChannelInstrumentParameter
         ):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004
                 "multichan_paramclass must be a (subclass of) "
                 "MultiChannelInstrumentParameter"
             )
@@ -289,7 +317,25 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
 
     @property
     def full_name(self) -> str:
-        return "_".join(self.name_parts)
+        full_name: str | None = self.__dict__.get("_cached_full_name")
+        if full_name is None:
+            full_name = "_".join(self.name_parts)
+            if self._has_static_name:
+                self.__dict__["_cached_full_name"] = full_name
+        return full_name
+
+    @cached_property
+    def _has_static_name(self) -> bool:
+        """
+        Whether :attr:`full_name` cannot change after the ``ChannelTuple``
+        has been created. See :attr:`InstrumentBase.full_name`.
+        """
+        cls = type(self)
+        return (
+            cls.name_parts is ChannelTuple.name_parts
+            and cls.short_name is ChannelTuple.short_name
+            and getattr(self._parent, "_has_static_name", False) is True
+        )
 
     @property
     def name_parts(self) -> list[str]:
@@ -311,9 +357,7 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
         name_parts.append(self.short_name)
         return name_parts
 
-    # the parameter obj should be called value but that would
-    # be an incompatible change
-    def index(  #  pyright: ignore[reportIncompatibleMethodOverride]
+    def index(
         self,
         obj: InstrumentModuleType,
         start: int = 0,
@@ -330,9 +374,7 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
         """
         return self._channels.index(obj, start, stop)
 
-    def count(  #  pyright: ignore[reportIncompatibleMethodOverride]
-        self, obj: InstrumentModuleType
-    ) -> int:
+    def count(self, obj: InstrumentModuleType) -> int:
         """Returns number of instances of the given object in the list
 
         Args:
@@ -380,7 +422,7 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
 
     def snapshot_base(
         self,
-        update: bool | None = True,
+        update: bool | SnapshotUpdate | None = "Only_invalid",
         params_to_skip_update: Sequence[str] | None = None,
     ) -> dict[Any, Any]:
         """
@@ -389,13 +431,13 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
         :class:`.NumpyJSONEncoder` supports).
 
         Args:
-            update: If True, update the state by querying the
-                instrument. If None only update if the state is known to be
-                invalid. If False, just use the latest values in memory
-                and never update.
+            update: If ``"All"``, update the state by querying the instrument.
+                If ``"Only_invalid"`` (the default) only update values whose
+                cache is invalid. If ``"Never"``, just use the latest values in
+                memory and never update.
             params_to_skip_update: List of parameter names that will be skipped
-                in update even if update is True. This is useful if you have
-                parameters that are slow to update but can be updated in a
+                in update even if update is ``"All"``. This is useful if you
+                have parameters that are slow to update but can be updated in a
                 different way (as in the qdac). If you want to skip the
                 update of certain parameters in all snapshots, use the
                 ``snapshot_get``  attribute of those parameters instead.
@@ -404,6 +446,7 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
             dict: base snapshot
 
         """
+        update = normalize_snapshot_update(update)
         if self._snapshotable:
             snap = {
                 "channels": {
@@ -440,11 +483,10 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
             AttributeError: If no parameter with the given name exists.
 
         """
-        if len(self) > 0:
-            # Check if this is a valid parameter
-            if name in self._channels[0].parameters:
-                param = self._construct_multiparam(name)
-                return param
+        # Check if this is a valid parameter
+        if len(self) > 0 and name in self._channels[0].parameters:
+            param = self._construct_multiparam(name)
+            return param
         raise AttributeError(
             f"'{self.__class__.__name__}' object has no parameter '{name}'"
         )
@@ -611,7 +653,9 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
         return sorted(set(names))
 
     def print_readable_snapshot(
-        self, update: bool = False, max_chars: int = 80
+        self,
+        update: bool | SnapshotUpdate | None = "Only_invalid",
+        max_chars: int = 80,
     ) -> None:
         if self._snapshotable:
             for channel in self._channels:
@@ -625,9 +669,7 @@ class ChannelTuple[InstrumentModuleType: "InstrumentModule"](
             chan.invalidate_cache()
 
 
-# in index method the parameter obj should be called value but that would
-# be an incompatible change
-class ChannelList[InstrumentModuleType: "InstrumentModule"](  #  pyright: ignore[reportIncompatibleMethodOverride]
+class ChannelList[InstrumentModuleType: "InstrumentModule"](
     ChannelTuple[InstrumentModuleType], MutableSequence[InstrumentModuleType]
 ):
     """
@@ -737,9 +779,7 @@ class ChannelList[InstrumentModuleType: "InstrumentModule"](  #  pyright: ignore
             channel.short_name: channel for channel in self._channels
         }
 
-    def append(  #  pyright: ignore[reportIncompatibleMethodOverride]
-        self, obj: InstrumentModuleType
-    ) -> None:
+    def append(self, obj: InstrumentModuleType) -> None:
         """
         Append a Channel to this list. Requires that the ChannelList is not
         locked and that the channel is of the same type as the ones in the list.
@@ -769,9 +809,7 @@ class ChannelList[InstrumentModuleType: "InstrumentModule"](  #  pyright: ignore
         self._channels.clear()
         self._channel_mapping.clear()
 
-    def remove(  #  pyright: ignore[reportIncompatibleMethodOverride]
-        self, obj: InstrumentModuleType
-    ) -> None:
+    def remove(self, obj: InstrumentModuleType) -> None:
         """
         Removes obj from ChannelList if not locked.
 
@@ -785,9 +823,7 @@ class ChannelList[InstrumentModuleType: "InstrumentModule"](  #  pyright: ignore
             self._channels.remove(obj)
             self._channel_mapping.pop(obj.short_name)
 
-    def extend(  #  pyright: ignore[reportIncompatibleMethodOverride]
-        self, objects: Iterable[InstrumentModuleType]
-    ) -> None:
+    def extend(self, objects: Iterable[InstrumentModuleType]) -> None:
         """
         Insert an iterable of objects into the list of channels.
 
@@ -806,9 +842,7 @@ class ChannelList[InstrumentModuleType: "InstrumentModule"](  #  pyright: ignore
         self._channels.extend(objects_tuple)
         self._channel_mapping.update({obj.short_name: obj for obj in objects_tuple})
 
-    def insert(  #  pyright: ignore[reportIncompatibleMethodOverride]
-        self, index: int, obj: InstrumentModuleType
-    ) -> None:
+    def insert(self, index: int, obj: InstrumentModuleType) -> None:
         """
         Insert an object into the ChannelList at a specific index.
 
@@ -892,7 +926,7 @@ class ChannelTupleValidator(Validator[InstrumentChannel]):
     def __init__(self, channel_list: ChannelTuple) -> None:
         # Save the base parameter list
         if not isinstance(channel_list, ChannelTuple):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004
                 "channel_list must be a ChannelTuple "
                 "object containing the "
                 "channels that should be validated"
@@ -924,8 +958,6 @@ class ChannelTupleValidator(Validator[InstrumentChannel]):
 
 class ChannelListValidator(ChannelTupleValidator):
     """Alias for backwards compatibility. Do not use"""
-
-    pass
 
 
 class AutoLoadableInstrumentChannel(InstrumentChannel):
@@ -1241,16 +1273,3 @@ class AutoLoadableChannelList[TAUTORELOADCHANNEL: AutoLoadableInstrumentChannel]
 
         self.append(new_channel)
         return new_channel
-
-
-if not TYPE_CHECKING:
-    from qcodes.utils.deprecate import _make_deprecated_typevars_getattr
-
-    _deprecated_typevars: dict[str, TypeVar] = {
-        "T": TypeVar("T", bound="ChannelTuple"),
-        "TAUTORELOADCHANNEL": TypeVar(
-            "TAUTORELOADCHANNEL", bound=AutoLoadableInstrumentChannel
-        ),
-    }
-
-    __getattr__ = _make_deprecated_typevars_getattr(__name__, _deprecated_typevars)

@@ -1,6 +1,6 @@
 import ctypes
 from functools import partial
-from typing import TYPE_CHECKING, Generic
+from typing import TYPE_CHECKING, Generic, Self
 
 import qcodes.validators as vals
 from qcodes.instrument import Instrument, InstrumentBaseKWArgs
@@ -40,10 +40,10 @@ class Measure(
 
 
 class KeysightM960x(Instrument):
-    """
+    r"""
     Provide a wrapper for the Keysight KtM960x DAC. This driver provides an
     interface into the IVI-C driver provided by Keysight. The .dll is installed
-    by default into C:\\Program Files\\IVI Foundation\\IVI\\Bin\\KtM960x_64.dll
+    by default into C:\Program Files\IVI Foundation\IVI\Bin\KtM960x_64.dll
     but a different path can be supplied to the constructor
     """
 
@@ -61,11 +61,10 @@ class KeysightM960x(Instrument):
 
         self._address = bytes(address, "ascii")
         self._options = bytes(options, "ascii")
-        self._session = ctypes.c_int(0)
         self._dll_loc = dll_path
         self._dll = ctypes.cdll.LoadLibrary(self._dll_loc)
 
-        self.output: Parameter = self.add_parameter(
+        self.output: Parameter[bool, Self] = self.add_parameter(
             "output",
             label="Source Output Enable",
             get_cmd=partial(self._get_vi_bool, KtM960xDefs.KTM960X_ATTR_OUTPUT_ENABLED),
@@ -74,7 +73,7 @@ class KeysightM960x(Instrument):
         )
         """Parameter output"""
 
-        self.voltage_level: Parameter = self.add_parameter(
+        self.voltage_level: Parameter[float, Self] = self.add_parameter(
             "voltage_level",
             label="Source Voltage Level",
             unit="Volt",
@@ -88,7 +87,7 @@ class KeysightM960x(Instrument):
         )
         """Parameter voltage_level"""
 
-        self.current_range: Parameter = self.add_parameter(
+        self.current_range: Parameter[float, Self] = self.add_parameter(
             "current_range",
             label="Output Current Range",
             unit="Amp",
@@ -102,7 +101,7 @@ class KeysightM960x(Instrument):
         )
         """Parameter current_range"""
 
-        self.measure_current_range: Parameter = self.add_parameter(
+        self.measure_current_range: Parameter[float, Self] = self.add_parameter(
             "measure_current_range",
             label="Current Measurement Range",
             unit="Amp",
@@ -116,7 +115,7 @@ class KeysightM960x(Instrument):
         )
         """Parameter measure_current_range"""
 
-        self.measure_current_time: Parameter = self.add_parameter(
+        self.measure_current_time: Parameter[float, Self] = self.add_parameter(
             "measure_current_time",
             label="Current Measurement Integration Time",
             unit="Seconds",
@@ -159,16 +158,25 @@ class KeysightM960x(Instrument):
             self._get_vi_string, KtM960xDefs.KTM960X_ATTR_INSTRUMENT_MANUFACTURER
         )
 
-        self._connect()
+        # Only assign the session once it has been opened successfully, so that
+        # close does not try to close a session that is not open.
+        self._session = self._connect()
 
         self.connect_message()
 
-    def _connect(self) -> None:
+    def _connect(self) -> ctypes.c_int:
+        """Open a session with the instrument and return it."""
+        session = ctypes.c_int(0)
         status = self._dll.KtM960x_InitWithOptions(
-            self._address, 1, 1, self._options, ctypes.byref(self._session)
+            self._address, 1, 1, self._options, ctypes.byref(session)
         )
         if status:
+            # The session may have been opened anyway, e.g. if the status is a
+            # (positive) warning. As the instrument is not created, close it.
+            if session.value:
+                self._dll.KtM960x_close(session)
             raise SystemError(f"connection to device failed! error: {status}")
+        return session
 
     def get_idn(self) -> dict[str, str | None]:
         """Generates the ``*IDN`` dictionary for qcodes"""
@@ -228,7 +236,7 @@ class KeysightM960x(Instrument):
     def get_errors(self) -> dict[int, str]:
         error_code = ctypes.c_int(-1)
         error_message = ctypes.create_string_buffer(256)
-        error_dict = dict()
+        error_dict = {}
         while error_code.value != 0:
             status = self._dll.KtM960x_error_query(
                 self._session, ctypes.byref(error_code), error_message
@@ -295,5 +303,8 @@ class KeysightM960x(Instrument):
         return int(v.value)
 
     def close(self) -> None:
-        self._dll.KtM960x_close(self._session)
+        # The instrument may already have been closed, or its initialization may
+        # have failed before opening the session.
+        if getattr(self, "_session", None) is not None:
+            self._dll.KtM960x_close(self._session)
         super().close()

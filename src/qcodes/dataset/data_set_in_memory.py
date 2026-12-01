@@ -19,7 +19,10 @@ from qcodes.dataset.data_set_protocol import (
     ParameterData,
 )
 from qcodes.dataset.descriptions.dependencies import InterDependencies_
-from qcodes.dataset.descriptions.rundescriber import RunDescriber
+from qcodes.dataset.descriptions.rundescriber import (
+    RunDescriber,
+    _freeze_rundescriber,
+)
 from qcodes.dataset.descriptions.versioning.converters import new_to_old
 from qcodes.dataset.export_config import DataExportType
 from qcodes.dataset.guids import generate_guid
@@ -47,6 +50,7 @@ from .dataset_helpers import _add_run_to_runs_table
 from .descriptions.versioning import serialization as serial
 from .experiment_settings import get_default_experiment_id
 from .exporters.export_info import ExportInfo
+from .exporters.netcdf_snapshot import _resolve_netcdf_snapshot_raw
 from .linked_datasets.links import str_to_links
 
 if TYPE_CHECKING:
@@ -115,6 +119,8 @@ class DataSetInMem(BaseDataSet):
             rundescriber = RunDescriber(interdeps, shapes=None)
 
         self._rundescriber = rundescriber
+        if not self.pristine:
+            self._rundescriber = _freeze_rundescriber(self._rundescriber)
         if parent_dataset_links is not None:
             self._parent_dataset_links = list(parent_dataset_links)
         else:
@@ -235,6 +241,8 @@ class DataSetInMem(BaseDataSet):
         # reading them back results in a numpy array of one element
         import xarray as xr
 
+        # h5netcdf, used to read a grouped snapshot, does not expand ``~``
+        path = os.path.abspath(os.path.expanduser(path))
         with xr.open_dataset(path, engine="h5netcdf") as loaded_data:
             parent_dataset_links = str_to_links(
                 loaded_data.attrs.get("parent_dataset_links", "[]")
@@ -254,9 +262,6 @@ class DataSetInMem(BaseDataSet):
             else:
                 run_id = int(loaded_data.captured_run_id)
                 counter = int(loaded_data.captured_counter)
-
-            path = str(path)
-            path = os.path.abspath(path)
 
             export_info = ExportInfo.from_str(loaded_data.attrs.get("export_info", ""))
             export_info.export_paths["nc"] = path
@@ -313,7 +318,7 @@ class DataSetInMem(BaseDataSet):
                 rundescriber=serial.from_json_to_current(loaded_data.run_description),
                 parent_dataset_links=parent_dataset_links,
                 export_info=export_info,
-                snapshot=loaded_data.snapshot,
+                snapshot=_resolve_netcdf_snapshot_raw(path, loaded_data.snapshot),
             )
             ds._cache = DataSetCacheDeferred(ds, path)
 
@@ -614,11 +619,13 @@ class DataSetInMem(BaseDataSet):
 
     def _add_to_dyn_column_if_in_db(self, tag: str, data: Any) -> None:
         if self._dataset_is_in_runs_table():
-            with contextlib.closing(
-                conn_from_dbpath_or_conn(conn=None, path_to_db=self._path_to_db)
-            ) as conn:
-                with atomic(conn) as aconn:
-                    add_data_to_dynamic_columns(aconn, self.run_id, {tag: data})
+            with (
+                contextlib.closing(
+                    conn_from_dbpath_or_conn(conn=None, path_to_db=self._path_to_db)
+                ) as conn,
+                atomic(conn) as aconn,
+            ):
+                add_data_to_dynamic_columns(aconn, self.run_id, {tag: data})
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -750,7 +757,6 @@ class DataSetInMem(BaseDataSet):
         self,
         interdeps: InterDependencies_,
         shapes: Shapes | None = None,
-        override: bool = False,
     ) -> None:
         """
         Set the interdependencies object (which holds all added
@@ -763,7 +769,7 @@ class DataSetInMem(BaseDataSet):
                 f"Wrong input type. Expected InterDepencies_, got {type(interdeps)}"
             )
 
-        if not self.pristine and not override:
+        if not self.pristine:
             mssg = "Can not set interdependencies on a DataSet that has been started."
             raise RuntimeError(mssg)
         self._rundescriber = RunDescriber(interdeps, shapes=shapes)
@@ -784,6 +790,7 @@ class DataSetInMem(BaseDataSet):
         """
         Perform the actions that must take place once the run has been started
         """
+        self._rundescriber = _freeze_rundescriber(self._rundescriber)
 
         with contextlib.closing(
             conn_from_dbpath_or_conn(conn=None, path_to_db=self._path_to_db)

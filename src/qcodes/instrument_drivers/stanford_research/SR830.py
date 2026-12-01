@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 import numpy as np
 
@@ -44,7 +44,7 @@ class ChannelTrace(ParameterWithSetpoints):
             )
 
         if not isinstance(self.root_instrument, SR830):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004
                 "Invalid parent instrument. ChannelBuffer can only live on an SR830."
             )
 
@@ -95,13 +95,16 @@ class ChannelBuffer(ArrayParameter):
     The instrument natively supports this in its TRCL call.
     """
 
-    def __init__(self, name: str, instrument: SR830, channel: int) -> None:
+    def __init__(
+        self, name: str, instrument: SR830, channel: int, **kwargs: Any
+    ) -> None:
         """
         Args:
             name: The name of the parameter
             instrument: The parent instrument
             channel: The relevant channel (1 or 2). The name should
                 should match this.
+            **kwargs: kwargs are forwarded to base class.
 
         """
         self._valid_channels = (1, 2)
@@ -112,7 +115,7 @@ class ChannelBuffer(ArrayParameter):
             )
 
         if not isinstance(instrument, SR830):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004
                 "Invalid parent instrument. ChannelBuffer can only live on an SR830."
             )
 
@@ -125,6 +128,7 @@ class ChannelBuffer(ArrayParameter):
             setpoint_units=("s",),
             docstring="Holds an acquired (part of the) data buffer of one channel.",
             instrument=instrument,
+            **kwargs,
         )
 
         self.channel = channel
@@ -148,7 +152,8 @@ class ChannelBuffer(ArrayParameter):
             self.setpoint_units = ("s",)
             self.setpoint_names = ("Time",)
             self.setpoint_labels = ("Time",)
-            self.setpoints = (tuple(np.linspace(0, N * dt, N)),)
+            # bin k is sampled at k / SR (SR830 manual, page 5-12)
+            self.setpoints = (tuple(np.arange(N) * dt),)
 
         self.shape = (N,)
 
@@ -286,7 +291,7 @@ class SR830(VisaInstrument):
         super().__init__(name, address, **kwargs)
 
         # Reference and phase
-        self.phase: Parameter = self.add_parameter(
+        self.phase: Parameter[float, Self] = self.add_parameter(
             "phase",
             label="Phase",
             get_cmd="PHAS?",
@@ -297,7 +302,7 @@ class SR830(VisaInstrument):
         )
         """Parameter phase"""
 
-        self.reference_source: Parameter = self.add_parameter(
+        self.reference_source: Parameter[str, Self] = self.add_parameter(
             "reference_source",
             label="Reference source",
             get_cmd="FMOD?",
@@ -310,7 +315,7 @@ class SR830(VisaInstrument):
         )
         """Parameter reference_source"""
 
-        self.frequency: Parameter = self.add_parameter(
+        self.frequency: Parameter[float, Self] = self.add_parameter(
             "frequency",
             label="Frequency",
             get_cmd="FREQ?",
@@ -321,7 +326,7 @@ class SR830(VisaInstrument):
         )
         """Parameter frequency"""
 
-        self.ext_trigger: Parameter = self.add_parameter(
+        self.ext_trigger: Parameter[str, Self] = self.add_parameter(
             "ext_trigger",
             label="External trigger",
             get_cmd="RSLP?",
@@ -334,7 +339,7 @@ class SR830(VisaInstrument):
         )
         """Parameter ext_trigger"""
 
-        self.harmonic: Parameter = self.add_parameter(
+        self.harmonic: Parameter[int, Self] = self.add_parameter(
             "harmonic",
             label="Harmonic",
             get_cmd="HARM?",
@@ -344,7 +349,7 @@ class SR830(VisaInstrument):
         )
         """Parameter harmonic"""
 
-        self.amplitude: Parameter = self.add_parameter(
+        self.amplitude: Parameter[float, Self] = self.add_parameter(
             "amplitude",
             label="Amplitude",
             get_cmd="SLVL?",
@@ -356,7 +361,7 @@ class SR830(VisaInstrument):
         """Parameter amplitude"""
 
         # Input and filter
-        self.input_config: Parameter = self.add_parameter(
+        self.input_config: Parameter[str, Self] = self.add_parameter(
             "input_config",
             label="Input configuration",
             get_cmd="ISRC?",
@@ -367,7 +372,7 @@ class SR830(VisaInstrument):
         )
         """Parameter input_config"""
 
-        self.input_shield: Parameter = self.add_parameter(
+        self.input_shield: Parameter[str, Self] = self.add_parameter(
             "input_shield",
             label="Input shield",
             get_cmd="IGND?",
@@ -379,7 +384,7 @@ class SR830(VisaInstrument):
         )
         """Parameter input_shield"""
 
-        self.input_coupling: Parameter = self.add_parameter(
+        self.input_coupling: Parameter[str, Self] = self.add_parameter(
             "input_coupling",
             label="Input coupling",
             get_cmd="ICPL?",
@@ -391,7 +396,7 @@ class SR830(VisaInstrument):
         )
         """Parameter input_coupling"""
 
-        self.notch_filter: Parameter = self.add_parameter(
+        self.notch_filter: Parameter[str, Self] = self.add_parameter(
             "notch_filter",
             label="Notch filter",
             get_cmd="ILIN?",
@@ -406,7 +411,7 @@ class SR830(VisaInstrument):
         """Parameter notch_filter"""
 
         # Gain and time constant
-        self.sensitivity: Parameter = self.add_parameter(
+        self.sensitivity: Parameter[float, Self] = self.add_parameter(
             name="sensitivity",
             label="Sensitivity",
             get_cmd="SENS?",
@@ -416,7 +421,7 @@ class SR830(VisaInstrument):
         )
         """Parameter sensitivity"""
 
-        self.reserve: Parameter = self.add_parameter(
+        self.reserve: Parameter[str, Self] = self.add_parameter(
             "reserve",
             label="Reserve",
             get_cmd="RMOD?",
@@ -429,7 +434,7 @@ class SR830(VisaInstrument):
         )
         """Parameter reserve"""
 
-        self.time_constant: Parameter = self.add_parameter(
+        self.time_constant: Parameter[float, Self] = self.add_parameter(
             "time_constant",
             label="Time constant",
             get_cmd="OFLT?",
@@ -460,7 +465,7 @@ class SR830(VisaInstrument):
         )
         """Parameter time_constant"""
 
-        self.filter_slope: Parameter = self.add_parameter(
+        self.filter_slope: Parameter[int, Self] = self.add_parameter(
             "filter_slope",
             label="Filter slope",
             get_cmd="OFSL?",
@@ -475,7 +480,7 @@ class SR830(VisaInstrument):
         )
         """Parameter filter_slope"""
 
-        self.sync_filter: Parameter = self.add_parameter(
+        self.sync_filter: Parameter[str, Self] = self.add_parameter(
             "sync_filter",
             label="Sync filter",
             get_cmd="SYNC?",
@@ -494,17 +499,17 @@ class SR830(VisaInstrument):
 
         # TODO: Parameters that can be set with multiple arguments
         # For the OEXP command for example two arguments are needed
-        self.X_offset: Parameter = self.add_parameter(
+        self.X_offset: Parameter[tuple[float, int], Self] = self.add_parameter(
             "X_offset", get_cmd="OEXP? 1", get_parser=parse_offset_get
         )
         """Parameter X_offset"""
 
-        self.Y_offset: Parameter = self.add_parameter(
+        self.Y_offset: Parameter[tuple[float, int], Self] = self.add_parameter(
             "Y_offset", get_cmd="OEXP? 2", get_parser=parse_offset_get
         )
         """Parameter Y_offset"""
 
-        self.R_offset: Parameter = self.add_parameter(
+        self.R_offset: Parameter[tuple[float, int], Self] = self.add_parameter(
             "R_offset", get_cmd="OEXP? 3", get_parser=parse_offset_get
         )
         """Parameter R_offset"""
@@ -529,7 +534,7 @@ class SR830(VisaInstrument):
             )
 
         # Setup
-        self.output_interface: Parameter = self.add_parameter(
+        self.output_interface: Parameter[str, Self] = self.add_parameter(
             "output_interface",
             label="Output interface",
             get_cmd="OUTX?",
@@ -542,27 +547,27 @@ class SR830(VisaInstrument):
         """Parameter output_interface"""
 
         # Data transfer
-        self.X: Parameter = self.add_parameter(
+        self.X: Parameter[float, Self] = self.add_parameter(
             "X", get_cmd="OUTP? 1", get_parser=float, unit="V"
         )
         """Parameter X"""
 
-        self.Y: Parameter = self.add_parameter(
+        self.Y: Parameter[float, Self] = self.add_parameter(
             "Y", get_cmd="OUTP? 2", get_parser=float, unit="V"
         )
         """Parameter Y"""
 
-        self.R: Parameter = self.add_parameter(
+        self.R: Parameter[float, Self] = self.add_parameter(
             "R", get_cmd="OUTP? 3", get_parser=float, unit="V"
         )
         """Parameter R"""
 
-        self.P: Parameter = self.add_parameter(
+        self.P: Parameter[float, Self] = self.add_parameter(
             "P", get_cmd="OUTP? 4", get_parser=float, unit="deg"
         )
         """Parameter P"""
 
-        self.complex_voltage: Parameter = self.add_parameter(
+        self.complex_voltage: Parameter[complex, Self] = self.add_parameter(
             "complex_voltage",
             label="Voltage",
             get_cmd=self._get_complex_voltage,
@@ -575,34 +580,36 @@ class SR830(VisaInstrument):
         """Complex voltage parameter calculated from X, Y phase using Z = X +j*Y"""
 
         # Data buffer settings
-        self.buffer_SR: Parameter = self.add_parameter(
-            "buffer_SR",
-            label="Buffer sample rate",
-            get_cmd="SRAT ?",
-            set_cmd=self._set_buffer_SR,
-            unit="Hz",
-            val_mapping={
-                62.5e-3: 0,
-                0.125: 1,
-                0.250: 2,
-                0.5: 3,
-                1: 4,
-                2: 5,
-                4: 6,
-                8: 7,
-                16: 8,
-                32: 9,
-                64: 10,
-                128: 11,
-                256: 12,
-                512: 13,
-                "Trigger": 14,
-            },
-            get_parser=int,
+        self.buffer_SR: Parameter[float | Literal["Trigger"], Self] = (
+            self.add_parameter(
+                "buffer_SR",
+                label="Buffer sample rate",
+                get_cmd="SRAT ?",
+                set_cmd=self._set_buffer_SR,
+                unit="Hz",
+                val_mapping={
+                    62.5e-3: 0,
+                    0.125: 1,
+                    0.250: 2,
+                    0.5: 3,
+                    1: 4,
+                    2: 5,
+                    4: 6,
+                    8: 7,
+                    16: 8,
+                    32: 9,
+                    64: 10,
+                    128: 11,
+                    256: 12,
+                    512: 13,
+                    "Trigger": 14,
+                },
+                get_parser=int,
+            )
         )
         """Parameter buffer_SR"""
 
-        self.buffer_acq_mode: Parameter = self.add_parameter(
+        self.buffer_acq_mode: Parameter[str, Self] = self.add_parameter(
             "buffer_acq_mode",
             label="Buffer acquistion mode",
             get_cmd="SEND ?",
@@ -612,7 +619,7 @@ class SR830(VisaInstrument):
         )
         """Parameter buffer_acq_mode"""
 
-        self.buffer_trig_mode: Parameter = self.add_parameter(
+        self.buffer_trig_mode: Parameter[str, Self] = self.add_parameter(
             "buffer_trig_mode",
             label="Buffer trigger start mode",
             get_cmd="TSTR ?",
@@ -622,7 +629,7 @@ class SR830(VisaInstrument):
         )
         """Parameter buffer_trig_mode"""
 
-        self.buffer_npts: Parameter = self.add_parameter(
+        self.buffer_npts: Parameter[int, Self] = self.add_parameter(
             "buffer_npts",
             label="Buffer number of stored points",
             get_cmd="SPTS ?",
@@ -984,17 +991,22 @@ class SR830(VisaInstrument):
         label: str | None = None,
     ) -> None:
         self.sweep_setpoints.sweep_array = np.linspace(start, stop, n_points)
-        self.sweep_setpoints.unit = sweep_param.unit
-        if label is not None:
-            self.sweep_setpoints.label = label
-        elif sweep_param.label is not None:
-            self.sweep_setpoints.label = sweep_param.label
+        self.sweep_setpoints.set_sweep_unit_and_label(
+            sweep_param.unit, label if label is not None else sweep_param.label
+        )
 
 
 class GeneratedSetPoints(Parameter):
     """
     A parameter that generates a setpoint array from start, stop and num points
     parameters.
+
+    With a constant sample rate the setpoints are the sample times, in "s" and
+    labelled "Time". With the "Trigger" sample rate they are ``sweep_array``,
+    with the unit and label of the sweep, set by
+    ``SR830.set_sweep_parameters`` or ``set_sweep_unit_and_label``. The sweep
+    unit and label are kept while a constant sample rate is used, and
+    restored when the sample rate is set to "Trigger" again.
     """
 
     def __init__(
@@ -1005,19 +1017,58 @@ class GeneratedSetPoints(Parameter):
     ) -> None:
         super().__init__(*args, **kwargs)
         self.sweep_array = sweep_array
+        # The unit and label of the sweep while ``unit`` and ``label`` show
+        # the sample times ("s" and "Time"); None while they show the sweep.
+        self._saved_sweep_unit_and_label: tuple[str, str] | None = None
         self.update_units_if_constant_sample_rate()
+
+    def set_sweep_unit_and_label(self, unit: str, label: str) -> None:
+        """
+        Set the unit and label of the sweep, used with the "Trigger" sample
+        rate. With a constant sample rate they are saved until the sample
+        rate is set to "Trigger", and the unit and label show the sample
+        times ("s" and "Time").
+        """
+        if self._saved_sweep_unit_and_label is None:
+            self.unit = unit
+            self.label = label
+        else:
+            self._saved_sweep_unit_and_label = (unit, label)
+            # undo any direct assignment, so that these are restored
+            self.unit = "s"
+            self.label = "Time"
 
     def update_units_if_constant_sample_rate(self) -> None:
         """
-        If the buffer is filled at a constant sample rate,
-        update the unit to "s" and label to "Time";
-        otherwise do nothing
+        Update the unit and label to match the current sample rate: "s" and
+        "Time" if the buffer is filled at a constant sample rate, otherwise
+        the unit and label of the sweep.
         """
         assert isinstance(self.root_instrument, SR830)
         SR = self.root_instrument.buffer_SR.get()
+        sweep_unit, sweep_label = self._sweep_unit_and_label()
         if SR != "Trigger":
+            self._saved_sweep_unit_and_label = (sweep_unit, sweep_label)
             self.unit = "s"
             self.label = "Time"
+        else:
+            self._saved_sweep_unit_and_label = None
+            self.unit = sweep_unit
+            self.label = sweep_label
+
+    def _sweep_unit_and_label(self) -> tuple[str, str]:
+        """
+        The current unit and label of the sweep. While the sample times are
+        shown, a unit or label other than "s" / "Time" was assigned directly
+        and replaces the saved one.
+        """
+        if self._saved_sweep_unit_and_label is None:
+            return self.unit, self.label
+        saved_unit, saved_label = self._saved_sweep_unit_and_label
+        return (
+            saved_unit if self.unit == "s" else self.unit,
+            saved_label if self.label == "Time" else self.label,
+        )
 
     def set_raw(self, value: Iterable[float | int]) -> None:
         self.sweep_array = value
@@ -1031,4 +1082,5 @@ class GeneratedSetPoints(Parameter):
             N = self.root_instrument.buffer_npts.get()
             dt = 1 / SR
 
-            return np.linspace(0, N * dt, N)
+            # bin k is sampled at k / SR (SR830 manual, page 5-12)
+            return np.arange(N) * dt

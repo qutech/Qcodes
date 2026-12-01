@@ -303,6 +303,12 @@
         "dataset": {
             "type": "object",
             "properties": {
+                "snapshot_compression": {
+                    "type": "string",
+                    "enum": ["none", "zstd"],
+                    "default": "none",
+                    "description": "Snapshot write policy: uncompressed JSON TEXT, readable by all QCoDeS versions, or lossless Zstandard level 1 BLOBs, readable by QCoDeS 0.64.0 and later. Reads support both independently of this setting."
+                },
                 "write_in_background": {
                     "type": "boolean",
                     "default": false,
@@ -373,6 +379,18 @@
                     "default": 1000,
                     "description": "Estimated size in MB above which the dataset will be exported in chuncks and recombined."
                 },
+                "export_netcdf_compression_level": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9,
+                    "default": 0,
+                    "description": "Deflate (gzip) compression level used when exporting datasets to netcdf. The default of 0 writes uncompressed files. A level of 4 is recommended when enabling compression since higher levels are slower with almost no additional size reduction."
+                },
+                "export_netcdf_snapshot_in_group": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Store the snapshot of datasets exported to netcdf as a variable in the 'qcodes_metadata' group, compressed with export_netcdf_compression_level, rather than as the 'snapshot' attribute. The 'snapshot' attribute then contains a pointer to that location. The snapshot is then only read when needed, which reduces the time to open files with large snapshots, and the file size when export_netcdf_compression_level is above 0. Tools that read the 'snapshot' attribute directly must be updated, e.g. to use qcodes.dataset.snapshot_from_netcdf. Files written with this enabled can be loaded with load_from_netcdf by older versions of QCoDeS, but the snapshot of the loaded dataset will only contain the pointer."
+                },
                 "load_from_exported_file": {
                     "description": "Flag to load metadata and raw data from exported file of type specified in export_type. If set to true, qcodes will try to import from file first, if it exists.",
                     "type": "boolean",
@@ -382,6 +400,35 @@
                     "type": "boolean",
                     "default": true,
                     "description": "Should the data be cached in memory as it is measured. Useful to disable for large datasets to save on memory consumption."
+                },
+                "raw_data_backend": {
+                    "type": "string",
+                    "enum": ["sqlite_main_db", "sqlite_per_dataset_db"],
+                    "default": "sqlite_main_db",
+                    "description": "Which backend stores dataset raw measurement data (the results tables). 'sqlite_main_db' (default) keeps the results in the main QCoDeS database. 'sqlite_per_dataset_db' writes each dataset's results to an individual per-dataset SQLite file while all metadata stays in the main database. Backend-specific settings live under raw_data_backend_config."
+                },
+                "raw_data_backend_config": {
+                    "type": "object",
+                    "default": {
+                        "sqlite_per_dataset_db": {
+                            "raw_data_path": "{db_location}"
+                        }
+                    },
+                    "description": "Backend-specific configuration, keyed by the raw_data_backend name. Each backend reads its own entry; add a new key here (and a new raw_data_backend enum value) when adding a new backend.",
+                    "properties": {
+                        "sqlite_per_dataset_db": {
+                            "type": "object",
+                            "description": "Configuration for the 'sqlite_per_dataset_db' results backend.",
+                            "properties": {
+                                "raw_data_path": {
+                                    "type": "string",
+                                    "default": "{db_location}",
+                                    "description": "Path to the folder where per-dataset raw data SQLite files are stored. {db_location} is a directory in the same folder as the .db file with a matching name, e.g. for ~/experiments.db raw data files will be stored in ~/experiments_db/"
+                                }
+                            },
+                            "required": ["raw_data_path"]
+                        }
+                    }
                 }
             },
             "description": "Settings related to the DataSet and Measurement Context manager",

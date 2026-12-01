@@ -18,7 +18,13 @@ CALLBACK_RUN_ID = None
 CALLBACK_SNAPSHOT = None
 
 
-def callback(result_list, data_set_len, state, run_id, snapshot):
+def callback(
+    result_list: "list[tuple[object, ...]]",
+    data_set_len: "int",
+    state: "object",
+    run_id: "int",
+    snapshot: "str | None",
+) -> "None":
     """
     default_callback example function implemented in the Web UI.
     """
@@ -28,7 +34,7 @@ def callback(result_list, data_set_len, state, run_id, snapshot):
     CALLBACK_SNAPSHOT = snapshot
 
 
-def reset_callback_globals():
+def reset_callback_globals() -> "None":
     global CALLBACK_COUNT, CALLBACK_RUN_ID, CALLBACK_SNAPSHOT
     CALLBACK_COUNT = 0
     CALLBACK_RUN_ID = None
@@ -36,8 +42,7 @@ def reset_callback_globals():
 
 
 @pytest.mark.usefixtures("experiment")
-@pytest.mark.parametrize("bg_writing", [True, False])
-def test_default_callback(bg_writing) -> None:
+def test_default_callback() -> None:
     """
     The Web UI needs to know the results of an experiment with the metadata.
     So a default_callback class variable is set by the Web UI with a callback
@@ -61,7 +66,7 @@ def test_default_callback(bg_writing) -> None:
             interdeps=InterDependencies_(),
             registered_parameters=[],
         )
-        test_set.mark_started(start_bg_writer=bg_writing)
+        test_set.mark_started()
         test_set.mark_completed()
         assert CALLBACK_SNAPSHOT == "reasonable_snapshot"
         assert CALLBACK_RUN_ID is not None
@@ -74,8 +79,44 @@ def test_default_callback(bg_writing) -> None:
 
 
 @pytest.mark.usefixtures("experiment")
+def test_default_callback_with_background_writing_not_supported() -> None:
+    """
+    Subscribers, such as the default callback, are not supported for a
+    dataset that is written in the background, so starting it raises.
+    """
+    test_set = None
+    try:
+        DataSaver.default_callback = {
+            "run_tables_subscription_callback": callback,
+            "run_tables_subscription_min_wait": 1,
+            "run_tables_subscription_min_count": 2,
+        }
+
+        test_set = new_data_set("test-dataset")
+        test_set.add_metadata("snapshot", "reasonable_snapshot")
+        DataSaver(
+            dataset=test_set,
+            write_period=0,
+            interdeps=InterDependencies_(),
+            registered_parameters=[],
+        )
+        with pytest.raises(
+            NotImplementedError,
+            match=r"written in the background.*removed with unsubscribe_all\(\)",
+        ):
+            test_set.mark_started(start_bg_writer=True)
+        assert test_set.pristine
+    finally:
+        DataSaver.default_callback = None
+        if test_set is not None:
+            # The dataset is never completed, so stop the subscriber explicitly.
+            test_set.unsubscribe_all()
+            test_set.conn.close()
+
+
+@pytest.mark.usefixtures("experiment")
 @pytest.mark.parametrize("bg_writing", [True, False])
-def test_numpy_types(bg_writing) -> None:
+def test_numpy_types(bg_writing: "bool") -> None:
     """
     Test that we can save numpy types in the data set
     """
@@ -135,7 +176,10 @@ def test_numpy_types(bg_writing) -> None:
     ],
 )
 @pytest.mark.parametrize("bg_writing", [True, False])
-def test_saving_numeric_values_as_text(numeric_type, bg_writing) -> None:
+def test_saving_numeric_values_as_text(
+    numeric_type: "Callable[[int], int | float | np.integer | np.floating]",
+    bg_writing: "bool",
+) -> None:
     """
     Test the saving numeric values into 'text' parameter raises an exception
     """

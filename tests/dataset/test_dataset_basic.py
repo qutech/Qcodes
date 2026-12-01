@@ -1,4 +1,5 @@
 import io
+import logging
 import random
 import re
 from copy import copy
@@ -22,13 +23,17 @@ from qcodes.dataset import (
 )
 from qcodes.dataset.data_set import DataSet
 from qcodes.dataset.data_set_protocol import CompletedError
-from qcodes.dataset.descriptions.dependencies import InterDependencies_
+from qcodes.dataset.descriptions.dependencies import (
+    FrozenInterDependencies_,
+    InterDependencies_,
+)
 from qcodes.dataset.descriptions.rundescriber import RunDescriber
 from qcodes.dataset.guids import parse_guid
 from qcodes.dataset.sqlite.connection import atomic, path_to_dbfile
 from qcodes.dataset.sqlite.database import _convert_array, get_DB_location
 from qcodes.dataset.sqlite.queries import _rewrite_timestamps, _unicode_categories
 from qcodes.parameters import ParamSpecBase
+from qcodes.utils import QCoDeSDeprecationWarning
 from qcodes.utils.types import complex_types, numpy_complex, numpy_floats, numpy_ints
 from tests.common import error_caused_by
 from tests.dataset.helper_functions import verify_data_dict
@@ -37,12 +42,16 @@ from tests.dataset.test_links import generate_some_links
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from pytest_mock import MockerFixture
+
     from qcodes.dataset.experiment_container import Experiment
+    from qcodes.dataset.sqlite.connection import AtomicConnection
+    from qcodes.dataset.sqlite.query_helpers import VALUE
 
 n_experiments = 0
 
 
-def make_shadow_dataset(dataset: DataSet):
+def make_shadow_dataset(dataset: DataSet) -> DataSet:
     """
     Creates a new DataSet object that points to the same run_id in the same
     database file as the given dataset object. Note that for a pristine run,
@@ -121,7 +130,7 @@ def test_dataset_length() -> None:
     assert len(ds) == 1
 
 
-def test_dataset_location(empty_temp_db_connection) -> None:
+def test_dataset_location(empty_temp_db_connection: "AtomicConnection") -> None:
     """
     Test that an dataset and experiment points to the correct db file when
     a connection is supplied.
@@ -203,7 +212,7 @@ def test_dataset_states() -> None:
 
 @pytest.mark.parametrize("start_bg_writer", (True, False))
 @pytest.mark.usefixtures("experiment")
-def test_mark_completed_twice(start_bg_writer) -> None:
+def test_mark_completed_twice(start_bg_writer: bool) -> None:
     """
     Ensure that its not an error to call mark_completed
     on an already completed dataset
@@ -212,6 +221,129 @@ def test_mark_completed_twice(start_bg_writer) -> None:
     ds.mark_started(start_bg_writer=start_bg_writer)
     ds.mark_completed()
     ds.mark_completed()
+
+
+@pytest.mark.parametrize("start_bg_writer", (True, False))
+@pytest.mark.usefixtures("experiment")
+def test_interdependencies_frozen_once_started(start_bg_writer: bool) -> None:
+    x = ParamSpecBase("x", "numeric")
+    y = ParamSpecBase("y", "numeric")
+    idps = InterDependencies_(dependencies={y: (x,)})
+    ds = DataSet()
+    ds.set_interdependencies(idps)
+    assert not isinstance(ds.description.interdeps, FrozenInterDependencies_)
+
+    ds.mark_started(start_bg_writer=start_bg_writer)
+    assert isinstance(ds.description.interdeps, FrozenInterDependencies_)
+    assert ds.description.interdeps == idps
+
+    ds.add_results([{"x": 1, "y": 2}])
+    ds.mark_completed()
+    assert isinstance(ds.description.interdeps, FrozenInterDependencies_)
+
+    loaded = load_by_id(ds.run_id)
+    assert isinstance(loaded.description.interdeps, FrozenInterDependencies_)
+    assert loaded.description == ds.description
+    assert loaded.the_same_dataset_as(ds)
+
+
+@pytest.mark.usefixtures("experiment")
+def test_set_interdependencies_override_is_deprecated() -> None:
+    x = ParamSpecBase("x", "numeric")
+    y = ParamSpecBase("y", "numeric")
+    idps = InterDependencies_(dependencies={y: (x,)})
+    ds = DataSet()
+    ds.set_interdependencies(idps)
+    ds.mark_started()
+
+    with pytest.raises(RuntimeError, match="has been started"):
+        ds.set_interdependencies(idps)
+
+    match = "The `override` argument of `DataSet.set_interdependencies` is deprecated"
+    with pytest.warns(QCoDeSDeprecationWarning, match=match):
+        ds.set_interdependencies(idps, override=True)  # pyright: ignore[reportDeprecated]
+    assert isinstance(ds.description.interdeps, FrozenInterDependencies_)
+    assert ds.description.interdeps == idps
+
+    with pytest.warns(QCoDeSDeprecationWarning, match=match):
+        ds.set_interdependencies(idps, None, True)  # pyright: ignore[reportDeprecated]
+
+    with (
+        pytest.warns(QCoDeSDeprecationWarning, match=match),
+        pytest.raises(RuntimeError, match="has been started"),
+    ):
+        ds.set_interdependencies(idps, override=False)  # pyright: ignore[reportDeprecated]
+
+
+@pytest.mark.usefixtures("experiment")
+def test_interdependencies_of_pristine_loaded_dataset_not_frozen() -> None:
+    x = ParamSpecBase("x", "numeric")
+    ds = DataSet(specs=InterDependencies_(standalones=(x,)))
+
+    loaded = load_by_id(ds.run_id)
+
+    assert loaded.pristine
+    assert not isinstance(loaded.description.interdeps, FrozenInterDependencies_)
+
+
+@pytest.mark.usefixtures("experiment")
+def test_get_parameter_data_of_pristine_dataset_without_parameters() -> None:
+    ds = DataSet()
+
+    assert ds.get_parameter_data() == {}
+
+
+@pytest.mark.usefixtures("experiment")
+def test_get_parameter_data_of_pristine_dataset_is_empty() -> None:
+    x = ParamSpecBase("x", "numeric")
+    y = ParamSpecBase("y", "numeric")
+    z = ParamSpecBase("z", "text")
+    w = ParamSpecBase("w", "array")
+    idps = InterDependencies_(dependencies={y: (x,), w: (x,)}, inferences={z: (y,)})
+    ds = DataSet()
+    ds.set_interdependencies(idps, shapes={"y": (3,), "w": (3,)})
+
+    pristine_data = ds.get_parameter_data()
+    pristine_y_data = ds.get_parameter_data("y")
+
+    # A pristine dataset holds no data, so reading from it gives the same
+    # result as reading from a started dataset that no data has been added to.
+    ds.mark_started()
+    started_data = ds.get_parameter_data()
+
+    assert list(pristine_data) == list(started_data)
+    assert set(pristine_data) == {"y", "w"}
+    assert list(pristine_y_data) == ["y"]
+    assert list(pristine_y_data["y"]) == ["y", "x", "z"]
+    for param, tree in started_data.items():
+        assert list(pristine_data[param]) == list(tree)
+        for name, values in tree.items():
+            pristine_values = pristine_data[param][name]
+            assert pristine_values.shape == values.shape == (0,)
+            assert pristine_values.dtype == values.dtype
+
+
+@pytest.mark.usefixtures("experiment")
+def test_get_parameter_data_of_dataset_started_through_other_handle() -> None:
+    x = ParamSpecBase("x", "numeric")
+    y = ParamSpecBase("y", "numeric")
+    writer = DataSet()
+    writer.set_interdependencies(InterDependencies_(dependencies={y: (x,)}))
+    reader = load_by_id(writer.run_id)
+
+    assert reader.get_parameter_data() == {}
+
+    writer.mark_started()
+    writer.add_results([{"x": 1.0, "y": 2.0}])
+    writer.mark_completed()
+
+    # The reader still considers itself pristine, but must read the data that
+    # was stored through the writer.
+    assert reader.pristine
+    for data in (reader.get_parameter_data(), reader.get_parameter_data("y")):
+        assert list(data) == ["y"]
+        np.testing.assert_array_equal(data["y"]["y"], [2.0])
+        np.testing.assert_array_equal(data["y"]["x"], [1.0])
 
 
 @pytest.mark.usefixtures("experiment")
@@ -243,7 +375,7 @@ def test_integer_timestamps_in_database_are_supported() -> None:
     assert isinstance(ds.completed_timestamp(), str)
 
 
-def test_dataset_read_only_properties(dataset) -> None:
+def test_dataset_read_only_properties(dataset: DataSet) -> None:
     read_only_props = [
         "run_id",
         "path_to_db",
@@ -272,26 +404,30 @@ def test_dataset_read_only_properties(dataset) -> None:
 
 @pytest.mark.usefixtures("experiment")
 @pytest.mark.parametrize("non_existing_run_id", (1, 0, -1, "number#42"))
-def test_create_dataset_from_non_existing_run_id(non_existing_run_id) -> None:
+def test_create_dataset_from_non_existing_run_id(
+    non_existing_run_id: int | str,
+) -> None:
     with pytest.raises(
         ValueError,
         match=f"Run with run_id {non_existing_run_id} does not exist in the database",
     ):
-        _ = DataSet(run_id=non_existing_run_id)
+        _ = DataSet(run_id=non_existing_run_id)  # pyright: ignore[reportArgumentType]
 
 
-def test_create_dataset_pass_both_connection_and_path_to_db(experiment) -> None:
+def test_create_dataset_pass_both_connection_and_path_to_db(
+    experiment: "Experiment",
+) -> None:
+    some_valid_connection = experiment.conn
     with pytest.raises(
         ValueError,
         match=re.escape(
             "Received BOTH conn and path_to_db. Please provide only one or the other."
         ),
     ):
-        some_valid_connection = experiment.conn
         _ = DataSet(path_to_db="some valid path", conn=some_valid_connection)
 
 
-def test_load_by_id(dataset) -> None:
+def test_load_by_id(dataset: DataSet) -> None:
     ds = load_by_id(dataset.run_id)
     assert dataset.run_id == ds.run_id
     assert dataset.path_to_db == ds.path_to_db
@@ -299,7 +435,7 @@ def test_load_by_id(dataset) -> None:
 
 @pytest.mark.usefixtures("experiment")
 @pytest.mark.parametrize("non_existing_run_id", (1, 0, -1))
-def test_load_by_id_for_nonexisting_run_id(non_existing_run_id) -> None:
+def test_load_by_id_for_nonexisting_run_id(non_existing_run_id: int) -> None:
     with pytest.raises(
         ValueError,
         match=f"Run with run_id {non_existing_run_id} does not exist in the database",
@@ -325,7 +461,9 @@ def test_load_by_id_for_none() -> None:
     ),
 )
 @pytest.mark.usefixtures("empty_temp_db")
-def test_add_experiments(experiment_name, sample_name, dataset_name) -> None:
+def test_add_experiments(
+    experiment_name: str, sample_name: str, dataset_name: str
+) -> None:
     qc.config.GUID_components.GUID_type = "random_sample"
 
     global n_experiments
@@ -394,7 +532,7 @@ def test_dependent_parameters() -> None:
     assert ds.dependent_parameters == (pss[3], pss[0])
 
 
-def test_set_interdependencies(dataset) -> None:
+def test_set_interdependencies(dataset: DataSet) -> None:
     exps = experiments()
     assert len(exps) == 1
     exp = exps[0]
@@ -420,7 +558,7 @@ def test_set_interdependencies(dataset) -> None:
     paramspecs = shadow_ds.paramspecs
 
     expected_keys = ["a_param", "b_param", "c_param"]
-    keys = sorted(list(paramspecs.keys()))
+    keys = sorted(paramspecs.keys())
     assert keys == expected_keys
     for expected_param_name in expected_keys:
         ps = paramspecs[expected_param_name]
@@ -557,17 +695,21 @@ def test_load_by_counter() -> None:
 
 @pytest.mark.usefixtures("experiment")
 @pytest.mark.parametrize("nonexisting_counter", (-1, 0, 1, None))
-def test_load_by_counter_for_nonexisting_counter(nonexisting_counter) -> None:
+def test_load_by_counter_for_nonexisting_counter(
+    nonexisting_counter: int | None,
+) -> None:
     exp_id = 1
     with pytest.raises(RuntimeError, match="Expected one row"):
-        _ = load_by_counter(exp_id, nonexisting_counter)
+        _ = load_by_counter(exp_id, nonexisting_counter)  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.usefixtures("empty_temp_db")
 @pytest.mark.parametrize("nonexisting_exp_id", (-1, 0, 1, None))
-def test_load_by_counter_for_nonexisting_experiment(nonexisting_exp_id) -> None:
+def test_load_by_counter_for_nonexisting_experiment(
+    nonexisting_exp_id: int | None,
+) -> None:
     with pytest.raises(RuntimeError, match="Expected one row"):
-        _ = load_by_counter(nonexisting_exp_id, 1)
+        _ = load_by_counter(nonexisting_exp_id, 1)  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.usefixtures("empty_temp_db")
@@ -576,13 +718,13 @@ def test_dataset_with_no_experiment_raises() -> None:
         new_data_set("test-dataset")
 
 
-def test_guid(dataset) -> None:
+def test_guid(dataset: DataSet) -> None:
     guid = dataset.guid
     assert len(guid) == 36
     parse_guid(guid)
 
 
-def test_numpy_ints(dataset) -> None:
+def test_numpy_ints(dataset: DataSet) -> None:
     """
     Test that we can insert numpy integers in the data set
     """
@@ -599,7 +741,7 @@ def test_numpy_ints(dataset) -> None:
     )
 
 
-def test_numpy_floats(dataset) -> None:
+def test_numpy_floats(dataset: DataSet) -> None:
     """
     Test that we can insert numpy floats in the data set
     """
@@ -615,7 +757,7 @@ def test_numpy_floats(dataset) -> None:
     assert np.allclose(data, expected_result, atol=1e-8)
 
 
-def test_numpy_complex(dataset) -> None:
+def test_numpy_complex(dataset: DataSet) -> None:
     """
     Test that we can insert numpy complex in the data set
     """
@@ -625,13 +767,15 @@ def test_numpy_complex(dataset) -> None:
     dataset.mark_started()
 
     results = [{"x": tp(2.0 + 3.0j)} for tp in numpy_complex]
-    dataset.add_results(results)
+    # TODO: VALUE in qcodes.dataset.sqlite.query_helpers does not include
+    # numpy scalar types although add_results supports them
+    dataset.add_results(results)  # pyright: ignore[reportArgumentType]
     expected_result = np.array([tp(2.0 + 3.0j) for tp in numpy_complex])
     result = dataset.get_parameter_data()
     np.testing.assert_array_equal(result["x"]["x"], expected_result)
 
 
-def test_numpy_nan(dataset) -> None:
+def test_numpy_nan(dataset: DataSet) -> None:
     parameter_m = ParamSpecBase("m", "numeric")
     idps = InterDependencies_(standalones=(parameter_m,))
     dataset.set_interdependencies(idps)
@@ -643,7 +787,7 @@ def test_numpy_nan(dataset) -> None:
     assert np.isnan(retrieved[1])
 
 
-def test_numpy_inf(dataset) -> None:
+def test_numpy_inf(dataset: DataSet) -> None:
     """
     Test that we can insert and retrieve numpy inf in the data set
     """
@@ -667,7 +811,7 @@ def test_backward_compat__adapt_array_v0_33() -> None:
         assert arr == _convert_array(out.read())
 
 
-def test_missing_keys(dataset) -> None:
+def test_missing_keys(dataset: DataSet) -> None:
     """
     Test that we can now have partial results with keys missing. This is for
     example handy when having an interleaved 1D and 2D sweep.
@@ -682,10 +826,10 @@ def test_missing_keys(dataset) -> None:
     dataset.set_interdependencies(idps)
     dataset.mark_started()
 
-    def fa(xv):
+    def fa(xv: int) -> int:
         return xv + 1
 
-    def fb(xv, yv):
+    def fb(xv: int, yv: int) -> int:
         return xv + 2 - yv * 3
 
     results = []
@@ -713,7 +857,9 @@ def test_missing_keys(dataset) -> None:
     )
 
 
-def test_get_description(experiment, some_interdeps) -> None:
+def test_get_description(
+    experiment: "Experiment", some_interdeps: list[InterDependencies_]
+) -> None:
     ds = DataSet()
 
     assert ds.run_id == 1
@@ -739,7 +885,7 @@ def test_get_description(experiment, some_interdeps) -> None:
     assert loaded_ds.description == expected_desc
 
 
-def test_metadata(experiment, request: FixtureRequest) -> None:
+def test_metadata(experiment: "Experiment", request: FixtureRequest) -> None:
     metadata1 = {"number": 1, "string": "Once upon a time..."}
     metadata2 = {"more": "meta"}
 
@@ -781,8 +927,27 @@ def test_metadata(experiment, request: FixtureRequest) -> None:
         ds1.add_metadata(good_tag, None)
     assert error_caused_by(e2, none_value_msg)
 
+    # A column holds a single SQLite value, so anything nested has to say so
+    # rather than surfacing as a bare sqlite3 binding error. See issue #1444.
+    for bad_value in ({"b": 1}, [1, 2], (1, 2), {1, 2}):
+        nested_value_msg = (
+            f"Tag {good_tag} has value of type {type(bad_value).__name__}. "
+            "That is not a valid metadata value"
+        )
+        with pytest.raises(
+            RuntimeError, match="Rolling back due to unhandled exception"
+        ) as e3:
+            ds1.add_metadata(good_tag, bad_value)
+        assert error_caused_by(e3, nested_value_msg)
 
-def test_the_same_dataset_as(some_interdeps, experiment) -> None:
+    # Values NumPy registers an adapter for must keep working.
+    ds1.add_metadata("np_scalar", np.int64(3))
+    assert ds1.metadata["np_scalar"] == 3
+
+
+def test_the_same_dataset_as(
+    some_interdeps: list[InterDependencies_], experiment: "Experiment"
+) -> None:
     ds = DataSet()
     ds.set_interdependencies(some_interdeps[1])
     ds.mark_started()
@@ -820,7 +985,7 @@ def test_parent_dataset_links_invalid_input() -> None:
 
 
 @pytest.mark.usefixtures("experiment")
-def test_parent_dataset_links(some_interdeps) -> None:
+def test_parent_dataset_links(some_interdeps: list[InterDependencies_]) -> None:
     """
     Test that we can set links and retrieve them when loading the dataset
     """
@@ -862,7 +1027,7 @@ class TestGetData:
     xdata = np.array(xvals)
 
     @pytest.fixture(autouse=True)
-    def ds_with_vals(self, dataset):
+    def ds_with_vals(self, dataset: DataSet) -> DataSet:
         """
         This fixture creates a DataSet with values that is to be used by all
         the tests in this class
@@ -906,9 +1071,13 @@ class TestGetData:
         ],
     )
     def test_get_data_with_start_and_end_args(
-        self, ds_with_vals, start, end, expected
+        self,
+        ds_with_vals: DataSet,
+        start: int | None,
+        end: int | None,
+        expected: npt.NDArray[np.int64] | list[np.int64],
     ) -> None:
-        data = ds_with_vals.get_parameter_data(self.x, start=start, end=end)["x"]
+        data = ds_with_vals.get_parameter_data(self.x.name, start=start, end=end)["x"]
         data = data["x"]
         np.testing.assert_array_equal(data, expected)
 
@@ -918,7 +1087,9 @@ class TestGetData:
     start=hst.one_of(hst.integers(1, 10**3), hst.none()),
     end=hst.one_of(hst.integers(1, 10**3), hst.none()),
 )
-def test_get_parameter_data(scalar_dataset, start, end) -> None:
+def test_get_parameter_data(
+    scalar_dataset: DataSet, start: int | None, end: int | None
+) -> None:
     input_names = ["param_3"]
 
     expected_names = {}
@@ -945,7 +1116,9 @@ def test_get_parameter_data(scalar_dataset, start, end) -> None:
     )
 
 
-def test_get_scalar_parameter_data_no_nulls(scalar_dataset_with_nulls) -> None:
+def test_get_scalar_parameter_data_no_nulls(
+    scalar_dataset_with_nulls: DataSet,
+) -> None:
     expected_names = {}
     expected_names["first_value"] = ["first_value", "setpoint"]
     expected_names["second_value"] = ["second_value", "setpoint"]
@@ -965,7 +1138,9 @@ def test_get_scalar_parameter_data_no_nulls(scalar_dataset_with_nulls) -> None:
     )
 
 
-def test_get_array_parameter_data_no_nulls(array_dataset_with_nulls) -> None:
+def test_get_array_parameter_data_no_nulls(
+    array_dataset_with_nulls: DataSet,
+) -> None:
     types = [p.type for p in array_dataset_with_nulls.paramspecs.values()]
 
     expected_names = {}
@@ -997,7 +1172,7 @@ def test_get_array_parameter_data_no_nulls(array_dataset_with_nulls) -> None:
     )
 
 
-def test_get_array_parameter_data(array_dataset) -> None:
+def test_get_array_parameter_data(array_dataset: DataSet) -> None:
     paramspecs = array_dataset.paramspecs
     types = [param.type for param in paramspecs.values()]
     par_name = "array_setpoint_param"
@@ -1026,7 +1201,7 @@ def test_get_array_parameter_data(array_dataset) -> None:
     )
 
 
-def test_get_multi_parameter_data(multi_dataset) -> None:
+def test_get_multi_parameter_data(multi_dataset: DataSet) -> None:
     paramspecs = multi_dataset.paramspecs
     types = [param.type for param in paramspecs.values()]
 
@@ -1085,7 +1260,9 @@ def test_get_multi_parameter_data(multi_dataset) -> None:
     start=hst.one_of(hst.integers(1, 9), hst.none()),
     end=hst.one_of(hst.integers(1, 9), hst.none()),
 )
-def test_get_array_in_scalar_param_data(array_in_scalar_dataset, start, end) -> None:
+def test_get_array_in_scalar_param_data(
+    array_in_scalar_dataset: DataSet, start: int | None, end: int | None
+) -> None:
     par_name = "array_setpoint_param"
     setpoint_name = "array_setpoint_param_this_setpoint"
 
@@ -1127,7 +1304,9 @@ def test_get_array_in_scalar_param_data(array_in_scalar_dataset, start, end) -> 
     )
 
 
-def test_get_varlen_array_in_scalar_param_data(varlen_array_in_scalar_dataset) -> None:
+def test_get_varlen_array_in_scalar_param_data(
+    varlen_array_in_scalar_dataset: DataSet,
+) -> None:
     par_name = "array_setpoint_param"
     setpoint_name = "array_setpoint_param_this_setpoint"
 
@@ -1175,7 +1354,7 @@ def test_get_varlen_array_in_scalar_param_data(varlen_array_in_scalar_dataset) -
     end=hst.one_of(hst.integers(1, 45), hst.none()),
 )
 def test_get_array_in_scalar_param_unrolled(
-    array_in_scalar_dataset_unrolled, start, end
+    array_in_scalar_dataset_unrolled: DataSet, start: int | None, end: int | None
 ) -> None:
     par_name = "array_setpoint_param"
     setpoint_name = "array_setpoint_param_this_setpoint"
@@ -1217,7 +1396,7 @@ def test_get_array_in_scalar_param_unrolled(
     )
 
 
-def test_get_array_in_str_param_data(array_in_str_dataset) -> None:
+def test_get_array_in_str_param_data(array_in_str_dataset: DataSet) -> None:
     paramspecs = array_in_str_dataset.paramspecs
     types = [param.type for param in paramspecs.values()]
 
@@ -1310,7 +1489,7 @@ def parameter_test_helper(
     expected_values: dict[str, list[np.ndarray]],
     start: int | None = None,
     end: int | None = None,
-):
+) -> None:
     """
     A helper function to compare the data we actually read out of a given
     dataset with the expected data.
@@ -1384,18 +1563,24 @@ def parameter_test_helper(
 
 
 def limit_data_to_start_end(
-    start, end, input_names, expected_names, expected_shapes, expected_values
-):
+    start: int | None,
+    end: int | None,
+    input_names: list[str],
+    expected_names: dict[str, list[str]],
+    expected_shapes: dict[str, list[tuple[int, ...]]],
+    expected_values: dict[str, list[np.ndarray]],
+) -> tuple[int | None, int | None]:
     if not (start is None and end is None):
         if start is None:
             start = 1
         elif end is None:
             # all the shapes are the same so pick the first one
             end = expected_shapes[input_names[0]][0][0]
+        assert start is not None and end is not None
         if end < start:
             for name in input_names:
-                expected_shapes[name] = ()
-                expected_values[name] = {}
+                expected_shapes[name] = []
+                expected_values[name] = []
         else:
             for name in input_names:
                 new_shapes = []
@@ -1427,3 +1612,38 @@ def test_create_dataset_with_readonly_throws_error() -> None:
 @pytest.mark.usefixtures("experiment")
 def test_create_dataset_with_conn_ignores_readonly(experiment: "Experiment") -> None:
     DataSet(conn=experiment.conn, read_only=True)
+
+
+@pytest.mark.parametrize("write_in_background", [True, False])
+def test_flush_data_to_database_logs_failure(
+    dataset: DataSet,
+    mocker: "MockerFixture",
+    caplog: pytest.LogCaptureFixture,
+    write_in_background: bool,
+) -> None:
+    """A failing write is logged with a traceback and does not drop the results."""
+    xparam = ParamSpecBase("x", "numeric")
+    idps = InterDependencies_(standalones=(xparam,))
+    dataset.set_interdependencies(idps)
+    dataset.mark_started()
+
+    mocker.patch.object(
+        dataset._writer_status, "write_in_background", write_in_background
+    )
+    mocker.patch.object(
+        dataset, "add_results", side_effect=RuntimeError("could not write")
+    )
+    results: list[dict[str, VALUE]] = [{"x": 1}]
+    dataset._results = results
+
+    with caplog.at_level(logging.ERROR, logger="qcodes.dataset.data_set"):
+        dataset._flush_data_to_database()
+
+    expected_message = (
+        "Could not enqueue result"
+        if write_in_background
+        else "Could not commit to database"
+    )
+    assert expected_message in caplog.text
+    assert "could not write" in caplog.text
+    assert dataset._results == results

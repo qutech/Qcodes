@@ -13,7 +13,7 @@ import ctypes
 import logging
 from functools import partial
 from threading import Lock
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, NewType, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, NewType
 from weakref import WeakValueDictionary
 
 from qcodes.parameters import ParameterBase
@@ -98,7 +98,7 @@ class DllWrapperMeta(type):
     """DLL-path-based 'singleton' metaclass for DLL wrapper classes"""
 
     # Only allow a single instance per DLL path.
-    _instances: WeakValueDictionary[str, Any] = WeakValueDictionary()
+    _instances: ClassVar[WeakValueDictionary[str, Any]] = WeakValueDictionary()
 
     def __call__(cls, dll_path: str, *args: Any, **kwargs: Any) -> Any:
         api = cls._instances.get(dll_path, None)
@@ -202,13 +202,3 @@ class WrappedDll(metaclass=DllWrapperMeta):
             *_normalize_params(*args),
         )
         return future.result()
-
-
-if not TYPE_CHECKING:
-    from qcodes.utils.deprecate import _make_deprecated_typevars_getattr
-
-    _deprecated_typevars: dict[str, TypeVar] = {
-        "T": TypeVar("T"),
-    }
-
-    __getattr__ = _make_deprecated_typevars_getattr(__name__, _deprecated_typevars)

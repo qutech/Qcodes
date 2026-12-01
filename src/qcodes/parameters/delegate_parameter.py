@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any, Generic
 
 from typing_extensions import TypeVar
 
+from qcodes.metadatable import normalize_snapshot_update
+
 from .parameter import Parameter, ParameterKWArgs
 from .parameter_base import InstrumentTypeVar_co, ParameterDataTypeVar
 
@@ -13,6 +15,7 @@ if TYPE_CHECKING:
     from typing import Unpack
 
     from qcodes.instrument import InstrumentBase
+    from qcodes.metadatable import SnapshotUpdate
     from qcodes.validators.validators import Validator
 
     from .parameter_base import (
@@ -154,12 +157,17 @@ class DelegateParameter(
                 self._parameter._from_value_to_raw_value(value)
             )
 
-        def _set_from_raw_value(self, raw_value: ParamRawDataType) -> None:
+        def set_from_raw_value(self, raw_value: ParamRawDataType) -> None:
             if self._parameter.source is None:
                 raise TypeError(
                     "Cannot set the cache of a DelegateParameter that delegates to None"
                 )
             self._parameter.source.cache.set(raw_value)
+
+        def _set_from_raw_value(self, raw_value: ParamRawDataType) -> None:
+            # Retained for backwards compatibility with code written before
+            # set_from_raw_value() was made public.
+            self.set_from_raw_value(raw_value)
 
         def _update_with(
             self,
@@ -176,7 +184,6 @@ class DelegateParameter(
             delegate parameter mirrors the cache of the source parameter by
             design, this method is just a noop.
             """
-            pass
 
         def __call__(self) -> _local_ParameterDataTypeVar:
             return self.get(get_if_invalid=True)
@@ -324,9 +331,10 @@ class DelegateParameter(
 
     def snapshot_base(
         self,
-        update: bool | None = True,
+        update: bool | SnapshotUpdate | None = "Only_invalid",
         params_to_skip_update: Sequence[str] | None = None,
     ) -> dict[Any, Any]:
+        update = normalize_snapshot_update(update)
         snapshot = super().snapshot_base(
             update=update, params_to_skip_update=params_to_skip_update
         )

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from qcodes.dataset.descriptions.dependencies import InterDependencies_
+from qcodes.dataset.descriptions.dependencies import (
+    FrozenInterDependencies_,
+    InterDependencies_,
+)
 
 from .versioning.converters import new_to_old, old_to_new
 from .versioning.v0 import InterDependencies
@@ -36,7 +39,7 @@ class RunDescriber:  # noqa: PLW1641
         self, interdeps: InterDependencies_, shapes: Shapes | None = None
     ) -> None:
         if not isinstance(interdeps, InterDependencies_):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004
                 "The interdeps arg must be of type: "
                 "InterDependencies_. "
                 f"Got {type(interdeps)}."
@@ -44,7 +47,10 @@ class RunDescriber:  # noqa: PLW1641
 
         self._interdeps = interdeps
 
-        self._shapes = shapes
+        # Copy the shapes so that later changes to the mapping supplied by the
+        # caller, e.g. when reusing it for another measurement, do not change
+        # the description of this run.
+        self._shapes = dict(shapes) if shapes is not None else None
         self._version = 3
 
     @property
@@ -108,9 +114,21 @@ class RunDescriber:  # noqa: PLW1641
             return False
         if self.interdeps != other.interdeps:
             return False
-        if self.shapes != other.shapes:
-            return False
-        return True
+        return self.shapes == other.shapes
 
     def __repr__(self) -> str:
         return f"RunDescriber({self.interdeps}, Shapes: {self._shapes})"
+
+
+def _freeze_rundescriber(rundescriber: RunDescriber) -> RunDescriber:
+    """
+    Return a :class:`RunDescriber` with frozen interdependencies. The
+    interdependencies of a dataset must not change once it has been started,
+    and freezing them allows caching the dependency lookups that are needed
+    when adding and reading data.
+    """
+    if isinstance(rundescriber.interdeps, FrozenInterDependencies_):
+        return rundescriber
+    return RunDescriber(
+        FrozenInterDependencies_(rundescriber.interdeps), shapes=rundescriber.shapes
+    )

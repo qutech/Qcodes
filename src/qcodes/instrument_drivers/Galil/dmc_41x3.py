@@ -4,7 +4,9 @@ This file holds the QCoDeS driver for the Galil DMC-41x3 motor controllers.
 Colloquially known as the "stepper motors".
 """
 
-from typing import TYPE_CHECKING
+import time
+from math import ceil
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import numpy.typing as npt
@@ -28,6 +30,53 @@ except ImportError as e:
         "follow instruction to be able to import gclib package in your "
         "environment."
     ) from e
+
+_POLL_INTERVAL_S = 0.01
+_DEFAULT_MOTION_TIMEOUT_S = 300.0
+_REPLY_RETRIES = 10
+
+
+def _strip_prompt(response: str) -> str:
+    """
+    Remove whitespace and the ``:`` prompt that gclib can leave around a reply.
+    """
+    return response.strip().strip(":").strip()
+
+
+def _parse_motion_flag(response: str) -> int | None:
+    """
+    Parse a single reply to ``MG _BG<axis>`` while polling for motion.
+
+    Under rapid polling gclib can return the bare ``:`` prompt or an empty
+    string instead of a number. Return ``None`` for such transient or
+    otherwise unparsable replies so that the caller can poll again.
+    """
+    cleaned = _strip_prompt(response)
+    if not cleaned:
+        return None
+    try:
+        return int(float(cleaned))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _parse_position_reply(response: str) -> dict[str, int]:
+    """
+    Parse the reply to ``PA ?,?,?`` into a dictionary with keys ``"A"``,
+    ``"B"`` and ``"C"``.
+
+    The controller returns exactly three numeric positions separated by
+    commas, e.g. ``"100, 200, 300"``.
+
+    Raises:
+        ValueError: if the reply does not contain three numbers.
+
+    """
+    parts = _strip_prompt(response).split(",")
+    if len(parts) != 3:
+        raise ValueError(f"Expected three positions, got {response!r}")
+    a, b, c = (int(float(part)) for part in parts)
+    return {"A": a, "B": b, "C": c}
 
 
 class GalilMotionController(Instrument):
@@ -61,8 +110,35 @@ class GalilMotionController(Instrument):
         This applies that Motion controller no more requests for an IP address
         and a connection to the Motion controller can be done by the IP
         address burned in.
+
+        If the address already contains gclib switches (e.g.
+        ``"<address> --direct -s ALL"``) it is used as is. Otherwise the
+        address forms ``"<address> --direct -s ALL"``, ``"<address> -s ALL"``
+        and ``"<address>"`` are tried in turn.
+
+        Raises:
+            RuntimeError: if the connection fails for all address forms.
+
         """
-        self.g.GOpen(self._address + " --direct -s ALL")
+        address = self._address
+        if "--" in address or " -" in address:
+            candidates = [address]
+        else:
+            candidates = [f"{address} --direct -s ALL", f"{address} -s ALL", address]
+
+        errors: list[str] = []
+        for candidate in candidates:
+            try:
+                self.g.GOpen(candidate)
+                return
+            except gclib.GclibError as e:
+                errors.append(f"{candidate!r}: {e}")
+
+        raise RuntimeError(
+            f"Failed to connect to Galil controller. Tried address strings: "
+            f"{candidates}. Confirm controller address/subnet reachability and "
+            f"power/link status. Errors: {' | '.join(errors)}"
+        )
 
     def get_idn(self) -> dict[str, str | None]:
         """
@@ -82,20 +158,50 @@ class GalilMotionController(Instrument):
         """
         Write for Galil motion controller
         """
-        self.g.GCommand(cmd + "\r")
+        # gclib appends the carriage return that terminates the command
+        self.g.GCommand(cmd)
 
     def ask_raw(self, cmd: str) -> str:
         """
         Asks/Reads data from Galil motion controller
+
+        Under rapid polling gclib can return the bare ``:`` prompt or an
+        empty string instead of the reply. Such replies are logged as a
+        warning and retried a few times before giving up. The prompt is
+        removed from the reply.
+
+        Raises:
+            RuntimeError: if the controller keeps returning empty replies.
+
         """
-        return self.g.GCommand(cmd + "\r")
+        for _ in range(_REPLY_RETRIES):
+            response = self._ask_once(cmd)
+            if response:
+                return response
+            time.sleep(_POLL_INTERVAL_S)
+        raise RuntimeError(
+            f"Got only empty replies to {cmd!r} after {_REPLY_RETRIES} attempts"
+        )
+
+    def _ask_once(self, cmd: str) -> str:
+        """
+        Ask once without retrying an empty reply. The ``:`` prompt is removed
+        from the reply, and an empty reply is logged as a warning.
+        """
+        # gclib appends the carriage return that terminates the command
+        response = _strip_prompt(self.g.GCommand(cmd))
+        if not response:
+            # Empty replies are not expected and may mean that replies no
+            # longer match their commands, so make them visible.
+            self.log.warning("Got an empty reply to %r from the controller", cmd)
+        return response
 
     def timeout(self, val: int) -> None:
         """
         Sets timeout for the instrument
 
         Args:
-            val: time in milliseconds. -1 disables the timeout
+            val: time in milliseconds. -1 restores the initial connection timeout.
 
         """
         if val < -1:
@@ -105,9 +211,14 @@ class GalilMotionController(Instrument):
 
     def close(self) -> None:
         """
-        Close connection to the instrument
+        Close connection to the instrument and irreversibly tear down the
+        instrument.
         """
-        self.g.GClose()
+        # The instrument may already have been closed, or its initialization may
+        # have failed before creating the connection.
+        if getattr(self, "g", None) is not None:
+            self.g.GClose()
+        super().close()
 
     def motion_complete(self, axes: str) -> None:
         """
@@ -143,7 +254,7 @@ class GalilDMC4133VectorMode(InstrumentChannel):
             min_value=-2147483648, max_value=2147483647
         )
 
-        self.coordinate_system: Parameter = self.add_parameter(
+        self.coordinate_system: Parameter[str, Self] = self.add_parameter(
             "coordinate_system",
             get_cmd="CA ?",
             get_parser=self._parse_coordinate_system_active,
@@ -156,7 +267,7 @@ class GalilDMC4133VectorMode(InstrumentChannel):
         )
         """activates coordinate system for the motion. Two  coordinate systems are possible with values 'S' and 'T'. All vector mode commands will apply to the active coordinate system."""
 
-        self.vector_acceleration: Parameter = self.add_parameter(
+        self.vector_acceleration: Parameter[int, Self] = self.add_parameter(
             "vector_acceleration",
             get_cmd="VA ?",
             get_parser=lambda s: int(float(s)),
@@ -167,7 +278,7 @@ class GalilDMC4133VectorMode(InstrumentChannel):
         )
         """sets and gets the defined vector's acceleration"""
 
-        self.vector_deceleration: Parameter = self.add_parameter(
+        self.vector_deceleration: Parameter[int, Self] = self.add_parameter(
             "vector_deceleration",
             get_cmd="VD ?",
             get_parser=lambda s: int(float(s)),
@@ -178,7 +289,7 @@ class GalilDMC4133VectorMode(InstrumentChannel):
         )
         """sets and gets the defined vector's deceleration"""
 
-        self.vector_speed: Parameter = self.add_parameter(
+        self.vector_speed: Parameter[int, Self] = self.add_parameter(
             "vector_speed",
             get_cmd="VS ?",
             get_parser=lambda s: int(float(s)),
@@ -271,7 +382,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         super().__init__(parent, name, **kwargs)
         self._axis = name
 
-        self.relative_position: Parameter = self.add_parameter(
+        self.relative_position: Parameter[int, Self] = self.add_parameter(
             "relative_position",
             unit="quadrature counts",
             get_cmd=f"MG _PR{self._axis}",
@@ -282,7 +393,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         )
         """sets relative position for the motor's move"""
 
-        self.speed: Parameter = self.add_parameter(
+        self.speed: Parameter[int, Self] = self.add_parameter(
             "speed",
             unit="counts/sec",
             get_cmd=f"MG _SP{self._axis}",
@@ -293,7 +404,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         )
         """speed for motor's motion"""
 
-        self.acceleration: Parameter = self.add_parameter(
+        self.acceleration: Parameter[int, Self] = self.add_parameter(
             "acceleration",
             unit="counts/sec2",
             get_cmd=f"MG _AC{self._axis}",
@@ -304,7 +415,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         )
         """acceleration for motor's motion"""
 
-        self.deceleration: Parameter = self.add_parameter(
+        self.deceleration: Parameter[int, Self] = self.add_parameter(
             "deceleration",
             unit="counts/sec2",
             get_cmd=f"MG _DC{self._axis}",
@@ -315,7 +426,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         )
         """deceleration for motor's motion"""
 
-        self.off_when_error_occurs: Parameter = self.add_parameter(
+        self.off_when_error_occurs: Parameter[str, Self] = self.add_parameter(
             "off_when_error_occurs",
             get_cmd=self._get_off_when_error_occurs,
             set_cmd=self._set_off_when_error_occurs,
@@ -330,7 +441,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         )
         """enables or disables the motor to automatically turn off when error occurs"""
 
-        self.reverse_sw_limit: Parameter = self.add_parameter(
+        self.reverse_sw_limit: Parameter[int, Self] = self.add_parameter(
             "reverse_sw_limit",
             unit="quadrature counts",
             get_cmd=f"MG _BL{self._axis}",
@@ -344,7 +455,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         )
         """can be used to set software reverse limit for the motor. motor motion will stop beyond this limit automatically. default value is -2147483648. this value effectively disables the reverse limit."""
 
-        self.forward_sw_limit: Parameter = self.add_parameter(
+        self.forward_sw_limit: Parameter[int, Self] = self.add_parameter(
             "forward_sw_limit",
             unit="quadrature counts",
             get_cmd=f"MG _FL{self._axis}",
@@ -375,9 +486,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         Gets the status if motor is automatically set to turn off when error
         occurs.
         """
-        val = self.ask(f"MG _OE{self._axis}")
-
-        return int(val[0])
+        return int(float(self.ask(f"MG _OE{self._axis}")))
 
     def _set_off_when_error_occurs(self, val: int) -> None:
         """
@@ -385,25 +494,25 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         """
         self.write(f"OE{self._axis}={val}")
 
-    def _set_deceleration(self, val: str) -> None:
+    def _set_deceleration(self, val: int) -> None:
         """
         Set deceleration for the motor's motion
         """
         self.write(f"DC{self._axis}={val}")
 
-    def _set_acceleration(self, val: str) -> None:
+    def _set_acceleration(self, val: int) -> None:
         """
         Set acceleration for the motor's motion
         """
         self.write(f"AC{self._axis}={val}")
 
-    def _set_speed(self, val: str) -> None:
+    def _set_speed(self, val: int) -> None:
         """
         Sets speed for motor's motion
         """
         self.write(f"SP{self._axis}={val}")
 
-    def _set_relative_position(self, val: str) -> None:
+    def _set_relative_position(self, val: int) -> None:
         """
         Sets relative position
         """
@@ -419,8 +528,7 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         """
         Tells motor on off status
         """
-        val = self.ask(f"MG _MO{self._axis}")
-        if val[0] == "1":
+        if int(float(self.ask(f"MG _MO{self._axis}"))) == 1:
             return "off"
         else:
             return "on"
@@ -444,16 +552,18 @@ class GalilDMC4133Motor(InstrumentChannel["GalilDMC4133Controller"]):
         """
         return int(float(self.ask(f"MG _BG{self._axis}")))
 
-    def wait_till_motor_motion_complete(self) -> None:
+    def wait_till_motor_motion_complete(
+        self, timeout_s: float = _DEFAULT_MOTION_TIMEOUT_S
+    ) -> None:
         """
         Wait for motion on the motor to complete
+
+        Args:
+            timeout_s: raise ``TimeoutError`` if the motor is still moving, or
+                keeps returning unparsable replies, after this many seconds.
+
         """
-        try:
-            while self.is_in_motion():
-                pass
-        except KeyboardInterrupt:
-            self.parent.abort()
-            self.off()
+        self.parent.wait_till_axes_motion_complete(self._axis, timeout_s)
 
     def error_magnitude(self) -> float:
         """
@@ -483,7 +593,7 @@ class GalilDMC4133Controller(GalilMotionController):
         """
         super().__init__(name=name, address=address, **kwargs)
 
-        self.position_format_decimals: Parameter = self.add_parameter(
+        self.position_format_decimals: Parameter[int, Self] = self.add_parameter(
             "position_format_decimals",
             get_cmd=None,
             set_cmd="PF 10.{}",
@@ -492,16 +602,16 @@ class GalilDMC4133Controller(GalilMotionController):
         )
         """sets number of decimals in the format of the position"""
 
-        self.absolute_position: Parameter = self.add_parameter(
+        self.absolute_position: Parameter[dict[str, int], Self] = self.add_parameter(
             "absolute_position",
             get_cmd=self._get_absolute_position,
-            set_cmd=None,
+            set_cmd=False,
             unit="quadrature counts",
             docstring="gets absolute position of the motors from the set origin",
         )
         """gets absolute position of the motors from the set origin"""
 
-        self.wait: Parameter = self.add_parameter(
+        self.wait: Parameter[int, Self] = self.add_parameter(
             "wait",
             get_cmd=None,
             set_cmd="WT {}",
@@ -551,13 +661,7 @@ class GalilDMC4133Controller(GalilMotionController):
         """
         Gets absolution position of the motors from the defined origin
         """
-        result = dict()
-        data = self.ask("PA ?,?,?").split(" ")
-        result["A"] = int(data[0][:-1])
-        result["B"] = int(data[1][:-1])
-        result["C"] = int(data[2])
-
-        return result
+        return _parse_position_reply(self.ask("PA ?,?,?"))
 
     def end_program(self) -> None:
         """
@@ -601,20 +705,85 @@ class GalilDMC4133Controller(GalilMotionController):
         """
         self.write("BG")
 
-    def wait_till_motion_complete(self) -> None:
+    def wait_till_axes_motion_complete(
+        self, axes: str = "ABC", timeout_s: float = _DEFAULT_MOTION_TIMEOUT_S
+    ) -> None:
         """
-        This method waits for the motion on all motors to complete
+        Wait until none of the given axes is moving
+
+        The controller is polled at a fixed interval. Transient empty replies
+        are logged as a warning and treated as "not yet finished". Each
+        query's I/O timeout is capped by the remaining motion timeout (rounded
+        up to milliseconds), and the original I/O timeout is restored
+        afterward. I/O errors before the motion deadline are propagated. If
+        the I/O timeout is -1, the initial connection timeout is not exposed
+        by gclib, so only the remaining motion timeout and the 32767 ms API
+        limit bound the query.
+
+        Args:
+            axes: axis letters to wait for, e.g. ``"AB"``.
+            timeout_s: raise ``TimeoutError`` if the axes are still moving, or
+                keep returning unparsable replies or fail to respond, after
+                this many seconds.
+
         """
+        deadline = time.monotonic() + timeout_s
         try:
-            while (
-                int(float(self.ask("MG _BGA")))
-                or int(float(self.ask("MG _BGB")))
-                or int(float(self.ask("MG _BGC")))
-            ):
-                pass
+            while True:
+                flags: dict[str, int | None] = {}
+                for axis in axes:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Axes {axes} did not finish moving within "
+                            f"{timeout_s:g}s (motion flags: {flags})."
+                        )
+                    original_timeout = self.g.timeout
+                    # GTimeout takes a signed short in the C API.
+                    query_timeout_ms = min(ceil(remaining * 1000), 32767)
+                    if original_timeout >= 0:
+                        query_timeout_ms = min(query_timeout_ms, original_timeout)
+                    try:
+                        self.timeout(query_timeout_ms)
+                        # poll once per query; an empty reply is treated as
+                        # "not yet finished" and polled again until the deadline
+                        response = self._ask_once(f"MG _BG{axis}")
+                    except gclib.GclibError as e:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Axes {axes} did not finish moving within "
+                                f"{timeout_s:g}s (querying axis {axis})."
+                            ) from e
+                        raise
+                    finally:
+                        self.timeout(original_timeout)
+                    flags[axis] = _parse_motion_flag(response)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Axes {axes} did not finish moving within "
+                        f"{timeout_s:g}s (motion flags: {flags})."
+                    )
+                # Done only when every axis reported a definite 0.
+                if all(flag == 0 for flag in flags.values()):
+                    return
+                time.sleep(min(_POLL_INTERVAL_S, remaining))
         except KeyboardInterrupt:
             self.abort()
-            self.motors_off()
+            self.write(f"MO {axes}")
+
+    def wait_till_motion_complete(
+        self, timeout_s: float = _DEFAULT_MOTION_TIMEOUT_S
+    ) -> None:
+        """
+        This method waits for the motion on all motors to complete
+
+        Args:
+            timeout_s: raise ``TimeoutError`` if the motors are still moving
+                after this many seconds.
+
+        """
+        self.wait_till_axes_motion_complete("ABC", timeout_s)
 
 
 class GalilDMC4133Arm:

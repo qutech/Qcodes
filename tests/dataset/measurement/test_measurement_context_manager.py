@@ -6,8 +6,7 @@ import random
 import re
 import traceback
 from functools import reduce
-from time import sleep
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import hypothesis.strategies as hst
 import numpy as np
@@ -21,11 +20,9 @@ from pytest import LogCaptureFixture
 import qcodes as qc
 import qcodes.validators as vals
 from qcodes.dataset.data_set import DataSet, load_by_id
-from qcodes.dataset.descriptions.dependencies import (
-    FrozenInterDependencies_,
-    InterDependencies_,
-)
-from qcodes.dataset.experiment_container import new_experiment
+from qcodes.dataset.data_set_protocol import DataSetType
+from qcodes.dataset.descriptions.dependencies import FrozenInterDependencies_
+from qcodes.dataset.experiment_container import Experiment, new_experiment
 from qcodes.dataset.export_config import DataExportType
 from qcodes.dataset.measurements import Measurement
 from qcodes.dataset.sqlite.connection import atomic_transaction
@@ -40,8 +37,20 @@ from qcodes.station import Station
 from qcodes.validators import Arrays, ComplexNumbers
 from tests.common import retry_until_does_not_throw
 
+if TYPE_CHECKING:
+    from pytest import TempPathFactory
+    from pytest_mock import MockerFixture
 
-def test_log_messages(caplog: LogCaptureFixture, meas_with_registered_param) -> None:
+    from qcodes.dataset.descriptions.versioning.rundescribertypes import Shapes
+    from qcodes.instrument_drivers.mock_instruments import (
+        DummyChannelInstrument,
+        DummyInstrument,
+    )
+
+
+def test_log_messages(
+    caplog: LogCaptureFixture, meas_with_registered_param: Measurement
+) -> None:
     caplog.set_level(logging.INFO)
 
     with meas_with_registered_param.run():
@@ -53,7 +62,7 @@ def test_log_messages(caplog: LogCaptureFixture, meas_with_registered_param) -> 
 
 
 def test_log_includes_extra_info(
-    caplog: LogCaptureFixture, meas_with_registered_param
+    caplog: LogCaptureFixture, meas_with_registered_param: Measurement
 ) -> None:
     caplog.set_level(logging.INFO)
     meas_with_registered_param._extra_log_info = "some extra info"
@@ -64,7 +73,9 @@ def test_log_includes_extra_info(
 
 
 @pytest.mark.usefixtures("experiment")
-def test_register_parameter_arg_types(DAC, DMM):
+def test_register_parameter_arg_types(
+    DAC: DummyInstrument, DMM: DummyInstrument
+) -> None:
     """Test basis and setpoints argument types."""
     meas = Measurement()
     meas.register_parameter(DAC.ch1)
@@ -88,7 +99,7 @@ def test_register_parameter_arg_types(DAC, DMM):
         meas.register_parameter(DMM.v1, setpoints=(DAC.ch1, 3))  # type: ignore[arg-type]
 
 
-def test_register_parameter_numbers(DAC, DMM) -> None:
+def test_register_parameter_numbers(DAC: DummyInstrument, DMM: DummyInstrument) -> None:
     """
     Test the registration of scalar QCoDeS parameters
     """
@@ -154,7 +165,7 @@ def test_register_parameter_numbers(DAC, DMM) -> None:
         meas.register_parameter(DMM.v1, setpoints=(DAC.ch2,))
 
 
-def test_register_custom_parameter(DAC) -> None:
+def test_register_custom_parameter(DAC: DummyInstrument) -> None:
     """
     Test the registration of custom parameters
     """
@@ -243,7 +254,7 @@ def test_register_delegate_parameters_with_late_source() -> None:
     assert meas.parameters["x"].type == "numeric"
 
 
-def test_register_delegate_parameters_with_late_source_chain():
+def test_register_delegate_parameters_with_late_source_chain() -> None:
     x_param = Parameter("x", set_cmd=None, get_cmd=None)
 
     complex_param = Parameter(
@@ -265,7 +276,7 @@ def test_register_delegate_parameters_with_late_source_chain():
     assert meas.parameters["x"].type == "numeric"
 
 
-def test_unregister_parameter(DAC, DMM) -> None:
+def test_unregister_parameter(DAC: DummyInstrument, DMM: DummyInstrument) -> None:
     """
     Test the unregistering of parameters.
     """
@@ -307,7 +318,7 @@ def test_unregister_parameter(DAC, DMM) -> None:
 
 @pytest.mark.usefixtures("experiment")
 @pytest.mark.parametrize("bg_writing", [True, False])
-def test_mixing_array_and_numeric(DAC, bg_writing) -> None:
+def test_mixing_array_and_numeric(DAC: DummyInstrument, bg_writing: bool) -> None:
     """
     Test that mixing array and numeric types is okay
     """
@@ -323,7 +334,9 @@ def test_mixing_array_and_numeric(DAC, bg_writing) -> None:
         )
 
 
-def test_measurement_name_default(experiment, DAC, DMM) -> None:
+def test_measurement_name_default(
+    experiment: Experiment, DAC: DummyInstrument, DMM: DummyInstrument
+) -> None:
     fmt = experiment.format_string
     exp_id = experiment.exp_id
 
@@ -344,7 +357,9 @@ def test_measurement_name_default(experiment, DAC, DMM) -> None:
         assert ds.name == default_name
 
 
-def test_measurement_name_changed_via_attribute(experiment, DAC, DMM) -> None:
+def test_measurement_name_changed_via_attribute(
+    experiment: Experiment, DAC: DummyInstrument, DMM: DummyInstrument
+) -> None:
     fmt = experiment.format_string
     exp_id = experiment.exp_id
 
@@ -365,7 +380,9 @@ def test_measurement_name_changed_via_attribute(experiment, DAC, DMM) -> None:
         assert ds.name == name
 
 
-def test_measurement_name_set_as_argument(experiment, DAC, DMM) -> None:
+def test_measurement_name_set_as_argument(
+    experiment: Experiment, DAC: DummyInstrument, DMM: DummyInstrument
+) -> None:
     fmt = experiment.format_string
     exp_id = experiment.exp_id
 
@@ -388,7 +405,7 @@ def test_measurement_name_set_as_argument(experiment, DAC, DMM) -> None:
 @settings(deadline=None)
 @given(wp=hst.one_of(hst.integers(), hst.floats(allow_nan=False), hst.text()))
 @pytest.mark.usefixtures("empty_temp_db")
-def test_setting_write_period(wp) -> None:
+def test_setting_write_period(wp: float | str) -> None:
     new_experiment("firstexp", sample_name="no sample")
     meas = Measurement()
     meas.register_custom_parameter(name="dummy")
@@ -410,13 +427,10 @@ def test_setting_write_period(wp) -> None:
 @settings(deadline=None)
 @given(wp=hst.one_of(hst.integers(), hst.floats(allow_nan=False), hst.text()))
 @pytest.mark.usefixtures("experiment")
-def test_setting_write_period_from_config(wp) -> None:
+def test_setting_write_period_from_config(wp: float | str) -> None:
     qc.config.dataset.write_period = wp
 
-    if isinstance(wp, str):
-        with pytest.raises(ValueError):
-            Measurement()
-    elif wp < 1e-3:
+    if isinstance(wp, str) or wp < 1e-3:
         with pytest.raises(ValueError):
             Measurement()
     else:
@@ -429,7 +443,7 @@ def test_setting_write_period_from_config(wp) -> None:
 
 @pytest.mark.parametrize("write_in_background", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_setting_write_in_background_from_config(write_in_background) -> None:
+def test_setting_write_in_background_from_config(write_in_background: bool) -> None:
     qc.config.dataset.write_in_background = write_in_background
 
     meas = Measurement()
@@ -441,7 +455,51 @@ def test_setting_write_in_background_from_config(write_in_background) -> None:
 
 
 @pytest.mark.usefixtures("experiment")
-def test_method_chaining(DAC) -> None:
+@pytest.mark.parametrize(
+    "dataset_class", [DataSetType.DataSet, DataSetType.DataSetInMem]
+)
+def test_run_without_registered_parameters_raises(
+    dataset_class: DataSetType,
+) -> None:
+    meas = Measurement()
+    with (
+        pytest.raises(RuntimeError, match="No parameters supplied"),
+        meas.run(dataset_class=dataset_class),
+    ):
+        pass
+
+
+@pytest.mark.usefixtures("experiment")
+@pytest.mark.parametrize(
+    "dataset_class", [DataSetType.DataSet, DataSetType.DataSetInMem]
+)
+def test_changing_shapes_after_run_does_not_change_dataset(
+    dataset_class: DataSetType,
+) -> None:
+    x = ManualParameter("x")
+    y = ManualParameter("y")
+    meas = Measurement()
+    meas.register_parameter(x)
+    meas.register_parameter(y, setpoints=(x,))
+    shapes: Shapes = {"y": (2, 2)}
+    meas.set_shapes(shapes)
+
+    with meas.run(dataset_class=dataset_class) as datasaver:
+        for i in range(4):
+            datasaver.add_result((x, i), (y, i))
+
+    # Reusing the shapes mapping, e.g. for a subsequent measurement, must not
+    # change the description or the data of the dataset that has been recorded.
+    shapes["y"] = (4,)
+
+    ds = datasaver.dataset
+    assert ds.description.shapes == {"y": (2, 2)}
+    assert ds.get_parameter_data()["y"]["y"].shape == (2, 2)
+    assert ds.cache.data()["y"]["y"].shape == (2, 2)
+
+
+@pytest.mark.usefixtures("experiment")
+def test_method_chaining(DAC: DummyInstrument) -> None:
     (
         Measurement()
         .register_parameter(DAC.ch1)
@@ -455,11 +513,11 @@ def test_method_chaining(DAC) -> None:
 @pytest.mark.usefixtures("experiment")
 @settings(deadline=None, suppress_health_check=(HealthCheck.function_scoped_fixture,))
 @given(words=hst.lists(elements=hst.text(), min_size=4, max_size=10))
-def test_enter_and_exit_actions(DAC, words) -> None:
+def test_enter_and_exit_actions(DAC: DummyInstrument, words: list[str]) -> None:
     # we use a list to check that the functions executed
     # in the correct order
 
-    def action(lst, word):
+    def action(lst: list[str], word: str) -> None:
         lst.append(word)
 
     meas = Measurement()
@@ -489,7 +547,9 @@ def test_enter_and_exit_actions(DAC, words) -> None:
         meas.add_after_run(action, testlist)
 
 
-def test_subscriptions(experiment, DAC, DMM) -> None:
+def test_subscriptions(
+    experiment: Experiment, DAC: DummyInstrument, DMM: DummyInstrument
+) -> None:
     """
     Test that subscribers are called at the moment the data is flushed to
     database
@@ -499,7 +559,11 @@ def test_subscriptions(experiment, DAC, DMM) -> None:
     automatically after the write_period passes after a add_result call.
     """
 
-    def collect_all_results(results, length, state):
+    def collect_all_results(
+        results: list[tuple[float, ...]],
+        length: int,
+        state: dict[int, list[tuple[float, ...]]],
+    ) -> None:
         """
         Updates the *state* to contain all the *results* acquired
         during the experiment run
@@ -511,7 +575,9 @@ def test_subscriptions(experiment, DAC, DMM) -> None:
         # the same length.
         state[length] = results
 
-    def collect_values_larger_than_7(results, length, state):
+    def collect_values_larger_than_7(
+        results: list[tuple[float, ...]], length: int, state: list[float]
+    ) -> None:
         """
         Appends to the *state* only the values from *results*
         that are larger than 7
@@ -577,15 +643,20 @@ def test_subscriptions(experiment, DAC, DMM) -> None:
             # wrap the assertions. This is going to ensure that some time is
             # given to the Subscriber threads to finish exhausting the queue.
             @retry_until_does_not_throw(
-                exception_class_to_expect=AssertionError, delay=0.5, tries=20
+                exception_class_to_expect=AssertionError, delay=0.05, tries=200
             )
-            def assert_states_updated_from_callbacks() -> None:
-                assert values_larger_than_7 == values_larger_than_7__expected
+            def assert_states_updated_from_callbacks(
+                num: int, expected_values: list[int]
+            ) -> None:
+                assert values_larger_than_7 == expected_values
                 assert list(all_results_dict.keys()) == [
                     result_index for result_index in range(1, num + 1 + 1)
                 ]
 
-            assert_states_updated_from_callbacks()
+            assert_states_updated_from_callbacks(
+                num=num,
+                expected_values=values_larger_than_7__expected,
+            )
 
     # Ensure that after exiting the "run()" context,
     # all subscribers get unsubscribed from the dataset
@@ -599,7 +670,7 @@ def test_subscriptions(experiment, DAC, DMM) -> None:
 
 
 def test_subscribers_called_at_exiting_context_if_queue_is_not_empty(
-    experiment, DAC
+    experiment: Experiment, DAC: DummyInstrument
 ) -> None:
     """
     Upon quitting the "run()" context, verify that in case the queue is
@@ -608,7 +679,9 @@ def test_subscribers_called_at_exiting_context_if_queue_is_not_empty(
     to a number that is larger than the number of value written to the dataset.
     """
 
-    def collect_x_vals(results, length, state):
+    def collect_x_vals(
+        results: list[tuple[float]], length: int, state: list[float]
+    ) -> None:
         """
         Collects first elements of results tuples in *state*
         """
@@ -643,18 +716,22 @@ def test_subscribers_called_at_exiting_context_if_queue_is_not_empty(
     assert collected_x_vals == given_x_vals
 
 
-@pytest.mark.serial
-@pytest.mark.flaky(reruns=5)
-def test_subscribers_called_for_all_data_points(experiment, DAC, DMM) -> None:
+def test_subscribers_called_for_all_data_points(
+    experiment: Experiment, DAC: DummyInstrument, DMM: DummyInstrument
+) -> None:
     N = random.randint(2000, 3000)
 
-    def sub_get_x_vals(results, length, state):
+    def sub_get_x_vals(
+        results: list[tuple[float, float]], length: int, state: list[float]
+    ) -> None:
         """
         A list of all x values
         """
         state += [res[0] for res in results]
 
-    def sub_get_y_vals(results, length, state):
+    def sub_get_y_vals(
+        results: list[tuple[float, float]], length: int, state: list[float]
+    ) -> None:
         """
         A list of all y values
         """
@@ -680,9 +757,24 @@ def test_subscribers_called_for_all_data_points(experiment, DAC, DMM) -> None:
     assert yvals == list(given_yvals)
 
 
-# There is no way around it: this test is slow. We test that write_period
-# works and hence we must wait for some time to elapse. Sorry.
-@pytest.mark.serial
+def test_subscribers_with_background_writing_not_supported(
+    experiment: Experiment, DAC: DummyInstrument
+) -> None:
+    meas = Measurement(exp=experiment)
+    meas.register_parameter(DAC.ch1)
+    meas.add_subscriber(lambda results, length, state: None, state=[])
+    no_of_runs = len(experiment)
+
+    with (
+        pytest.raises(NotImplementedError, match="written in the background"),
+        meas.run(write_in_background=True),
+    ):
+        pass
+
+    # the error is raised before the run is created
+    assert len(experiment) == no_of_runs
+
+
 @settings(
     max_examples=5,
     deadline=None,
@@ -695,7 +787,14 @@ def test_subscribers_called_for_all_data_points(experiment, DAC, DMM) -> None:
     get_values=hst.lists(elements=hst.floats(), min_size=20, max_size=20),
 )
 def test_datasaver_scalars(
-    experiment, DAC, DMM, set_values, get_values, breakpoint, write_period
+    experiment: Experiment,
+    DAC: DummyInstrument,
+    DMM: DummyInstrument,
+    mocker: MockerFixture,
+    set_values: list[float],
+    get_values: list[float],
+    breakpoint: int,
+    write_period: float,
 ) -> None:
     no_of_runs = len(experiment)
 
@@ -709,21 +808,24 @@ def test_datasaver_scalars(
     meas.register_parameter(DAC.ch1)
     meas.register_parameter(DMM.v1, setpoints=(DAC.ch1,))
 
+    # Drive the clock that the DataSaver uses for write_period by hand, so
+    # that the outcome does not depend on how fast the machine runs the test.
+    now = 0.0
+
+    def fake_perf_counter() -> float:
+        return now
+
+    mocker.patch("qcodes.dataset.measurements.perf_counter", fake_perf_counter)
+
     with meas.run() as datasaver:
         for set_v, get_v in zip(set_values[:breakpoint], get_values[:breakpoint]):
             datasaver.add_result((DAC.ch1, set_v), (DMM.v1, get_v))
 
         assert datasaver._dataset.number_of_results == 0
-        sleep(write_period * 1.1)
+        now += write_period * 1.1
         datasaver.add_result(
             (DAC.ch1, set_values[breakpoint]), (DMM.v1, get_values[breakpoint])
         )
-        # test that work with time intervals are often flaky
-        # so we add a bit more wait time here if the expected number
-        # of points have not been written
-        for _ in range(10):
-            if not datasaver.points_written == breakpoint + 1:
-                sleep(write_period * 1.1)
         assert datasaver.points_written == breakpoint + 1
 
     assert datasaver.run_id == no_of_runs + 1
@@ -736,18 +838,19 @@ def test_datasaver_scalars(
 
     ds = datasaver.dataset
     assert isinstance(ds, DataSet)
-    assert isinstance(ds.description.interdeps, InterDependencies_)
-    assert not isinstance(ds.description.interdeps, FrozenInterDependencies_)
+    assert isinstance(ds.description.interdeps, FrozenInterDependencies_)
 
     loaded_ds = load_by_id(ds.run_id)
 
-    assert isinstance(loaded_ds.description.interdeps, InterDependencies_)
-    assert not isinstance(loaded_ds.description.interdeps, FrozenInterDependencies_)
+    assert isinstance(loaded_ds.description.interdeps, FrozenInterDependencies_)
+    assert loaded_ds.description == ds.description
 
     # More assertions of setpoints, labels and units in the DB!
 
 
-def test_datasaver_inst_metadata(experiment, DAC_with_metadata, DMM) -> None:
+def test_datasaver_inst_metadata(
+    experiment: Experiment, DAC_with_metadata: DummyInstrument, DMM: DummyInstrument
+) -> None:
     """
     Check that additional instrument metadata is captured into the dataset snapshot
     """
@@ -770,7 +873,7 @@ def test_datasaver_inst_metadata(experiment, DAC_with_metadata, DMM) -> None:
 
 
 def test_exception_happened_during_measurement_is_stored_in_dataset_metadata(
-    experiment,
+    experiment: Experiment,
 ) -> None:
     meas = Measurement()
     meas.register_custom_parameter(name="nodata")
@@ -780,11 +883,13 @@ def test_exception_happened_during_measurement_is_stored_in_dataset_metadata(
 
     dataset = None
     # `pytest.raises`` is used here instead of custom try-except for convenience
-    with pytest.raises(SomeMeasurementException, match="foo") as e:
-        with meas.run() as datasaver:
-            dataset = datasaver.dataset
+    with (  # noqa: PT012
+        pytest.raises(SomeMeasurementException, match="foo") as e,
+        meas.run() as datasaver,
+    ):
+        dataset = datasaver.dataset
 
-            raise SomeMeasurementException("foo")
+        raise SomeMeasurementException("foo")
     assert dataset is not None
     metadata = dataset.metadata
     assert "measurement_exception" in metadata
@@ -800,7 +905,7 @@ def test_exception_happened_during_measurement_is_stored_in_dataset_metadata(
 @settings(max_examples=10, deadline=None)
 @given(N=hst.integers(min_value=2, max_value=500))
 @pytest.mark.usefixtures("empty_temp_db")
-def test_datasaver_arrays_lists_tuples(bg_writing, N) -> None:
+def test_datasaver_arrays_lists_tuples(bg_writing: bool, N: int) -> None:
     new_experiment("firstexp", sample_name="no sample")
 
     meas = Measurement()
@@ -883,7 +988,7 @@ def test_datasaver_arrays_lists_tuples(bg_writing, N) -> None:
 @settings(max_examples=10, deadline=None)
 @given(N=hst.integers(min_value=2, max_value=500))
 @pytest.mark.usefixtures("empty_temp_db")
-def test_datasaver_numeric_and_array_paramtype(bg_writing, N) -> None:
+def test_datasaver_numeric_and_array_paramtype(bg_writing: bool, N: int) -> None:
     """
     Test saving one parameter with 'numeric' paramtype and one parameter with
     'array' paramtype
@@ -919,7 +1024,7 @@ def test_datasaver_numeric_and_array_paramtype(bg_writing, N) -> None:
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("empty_temp_db")
-def test_datasaver_numeric_after_array_paramtype(bg_writing) -> None:
+def test_datasaver_numeric_after_array_paramtype(bg_writing: bool) -> None:
     """
     Test that passing values for 'array' parameter in `add_result` before
     passing values for 'numeric' parameter works.
@@ -956,7 +1061,7 @@ def test_datasaver_numeric_after_array_paramtype(bg_writing) -> None:
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_datasaver_foul_input(bg_writing) -> None:
+def test_datasaver_foul_input(bg_writing: bool) -> None:
     meas = Measurement()
 
     meas.register_custom_parameter(
@@ -976,7 +1081,9 @@ def test_datasaver_foul_input(bg_writing) -> None:
 @pytest.mark.usefixtures("empty_temp_db")
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
-def test_datasaver_unsized_arrays(N, storage_type, bg_writing) -> None:
+def test_datasaver_unsized_arrays(
+    N: int, storage_type: Literal["numeric", "array"], bg_writing: bool
+) -> None:
     new_experiment("firstexp", sample_name="no sample")
 
     meas = Measurement()
@@ -1037,7 +1144,14 @@ def test_datasaver_unsized_arrays(N, storage_type, bg_writing) -> None:
 @pytest.mark.parametrize("param_type", ["np_array", "tuple", "list"])
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 def test_datasaver_arrayparams(
-    SpectrumAnalyzer, DAC, N, M, param_type, storage_type, seed, bg_writing
+    SpectrumAnalyzer: DummyInstrument,
+    DAC: DummyInstrument,
+    N: int,
+    M: int,
+    param_type: Literal["np_array", "tuple", "list"],
+    storage_type: Literal["numeric", "array"],
+    seed: int,
+    bg_writing: bool,
 ) -> None:
     """
     Test that data is stored correctly for array parameters that
@@ -1119,7 +1233,11 @@ def test_datasaver_arrayparams(
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_array_parameters_channel(
-    channel_array_instrument, DAC, N, storage_type, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    N: int,
+    storage_type: Literal["numeric", "array"],
+    bg_writing: bool,
 ) -> None:
     meas = Measurement()
 
@@ -1186,7 +1304,11 @@ def test_datasaver_array_parameters_channel(
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_parameter_with_setpoints(
-    channel_array_instrument, DAC, n, storage_type, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    n: int,
+    storage_type: Literal["numeric", "array"],
+    bg_writing: bool,
 ) -> None:
     chan = channel_array_instrument.A
     param = chan.dummy_parameter_with_setpoints
@@ -1263,7 +1385,11 @@ def test_datasaver_parameter_with_setpoints(
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_parameter_with_setpoints_explicitly_expanded(
-    channel_array_instrument, DAC, n, storage_type, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    n: int,
+    storage_type: Literal["numeric", "array"],
+    bg_writing: bool,
 ) -> None:
     chan = channel_array_instrument.A
     param = chan.dummy_parameter_with_setpoints
@@ -1332,7 +1458,7 @@ def test_datasaver_parameter_with_setpoints_explicitly_expanded(
 
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_parameter_with_setpoints_that_are_different_raises(
-    channel_array_instrument, DAC
+    channel_array_instrument: DummyChannelInstrument, DAC: DummyInstrument
 ) -> None:
     chan = channel_array_instrument.A
     param = chan.dummy_parameter_with_setpoints_2d
@@ -1355,10 +1481,12 @@ def test_datasaver_parameter_with_setpoints_that_are_different_raises(
 
     assert dep_ps in meas._interdeps.dependencies[param_ps]
 
-    with meas.run() as datasaver:
+    with (
+        meas.run() as datasaver,
+        pytest.raises(ValueError, match="Multiple distinct values found for"),
+    ):
         # This fails because a 2D PWS expects 2D setpoints parameter values (ie a grid)
-        with pytest.raises(ValueError, match="Multiple distinct values found for"):
-            datasaver.add_result((param, param.get()), (sp_param_1, sp_param_1.get()))
+        datasaver.add_result((param, param.get()), (sp_param_1, sp_param_1.get()))
 
 
 @pytest.mark.parametrize("bg_writing", [True, False])
@@ -1370,7 +1498,10 @@ def test_datasaver_parameter_with_setpoints_that_are_different_raises(
 @given(n=hst.integers(min_value=5, max_value=500))
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_parameter_with_setpoints_complex(
-    channel_array_instrument, DAC, n, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    n: int,
+    bg_writing: bool,
 ) -> None:
     chan = channel_array_instrument.A
     param = chan.dummy_parameter_with_setpoints_complex
@@ -1428,7 +1559,10 @@ def test_datasaver_parameter_with_setpoints_complex(
 @given(n=hst.integers(min_value=5, max_value=500))
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_parameter_with_setpoints_complex_explicitly_expanded(
-    channel_array_instrument, DAC, n, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    n: int,
+    bg_writing: bool,
 ) -> None:
     chan = channel_array_instrument.A
     param = chan.dummy_parameter_with_setpoints_complex
@@ -1481,7 +1615,10 @@ def test_datasaver_parameter_with_setpoints_complex_explicitly_expanded(
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_parameter_with_setpoints_missing_reg_raises(
-    channel_array_instrument, DAC, storage_type, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    storage_type: Literal["numeric", "array"],
+    bg_writing: bool,
 ) -> None:
     """
     Test that if for whatever reason new setpoints are added after
@@ -1524,7 +1661,10 @@ def test_datasaver_parameter_with_setpoints_missing_reg_raises(
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_parameter_with_setpoints_reg_but_missing_validator(
-    channel_array_instrument, DAC, storage_type, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    storage_type: Literal["numeric", "array"],
+    bg_writing: bool,
 ) -> None:
     """
     Test that if for whatever reason the setpoints are removed between
@@ -1542,8 +1682,9 @@ def test_datasaver_parameter_with_setpoints_reg_but_missing_validator(
 
     param.setpoints = ()
 
-    with meas.run(write_in_background=bg_writing) as datasaver:
-        with pytest.raises(
+    with (
+        meas.run(write_in_background=bg_writing) as datasaver,
+        pytest.raises(
             ValueError,
             match=r"Shape of output is not"
             r" consistent with setpoints."
@@ -1554,11 +1695,13 @@ def test_datasaver_parameter_with_setpoints_reg_but_missing_validator(
             r"shape \(\)', 'getting dummy_"
             r"channel_inst_ChanA_dummy_"
             r"parameter_with_setpoints",
-        ):
-            datasaver.add_result(*expand_setpoints_helper(param))
+        ),
+    ):
+        datasaver.add_result(*expand_setpoints_helper(param))
 
-    with meas.run(write_in_background=bg_writing) as datasaver:
-        with pytest.raises(
+    with (
+        meas.run(write_in_background=bg_writing) as datasaver,
+        pytest.raises(
             ValueError,
             match=r"Shape of output is not"
             r" consistent with setpoints."
@@ -1569,15 +1712,19 @@ def test_datasaver_parameter_with_setpoints_reg_but_missing_validator(
             r"shape \(\)', 'getting dummy_"
             r"channel_inst_ChanA_dummy_"
             r"parameter_with_setpoints",
-        ):
-            datasaver.add_result((param, param.get()))
+        ),
+    ):
+        datasaver.add_result((param, param.get()))
 
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_parameter_with_setpoints_reg_but_missing(
-    channel_array_instrument, DAC, storage_type, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    storage_type: Literal["numeric", "array"],
+    bg_writing: bool,
 ) -> None:
     """
     Test that if for whatever reason the setpoints of a QCoDeS parameter are
@@ -1619,7 +1766,11 @@ def test_datasaver_parameter_with_setpoints_reg_but_missing(
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 @pytest.mark.parametrize("bg_writing", [True, False])
 def test_datasaver_array_parameters_array(
-    channel_array_instrument, DAC, N, storage_type, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    N: int,
+    storage_type: Literal["numeric", "array"],
+    bg_writing: bool,
 ) -> None:
     """
     Test that storing array parameters inside a loop works as expected
@@ -1705,7 +1856,10 @@ def test_datasaver_array_parameters_array(
 @given(N=hst.integers(min_value=5, max_value=500))
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_complex_array_parameters_array(
-    channel_array_instrument, DAC, N, bg_writing
+    channel_array_instrument: DummyChannelInstrument,
+    DAC: DummyInstrument,
+    N: int,
+    bg_writing: bool,
 ) -> None:
     """
     Test that storing a complex array parameters inside a loop with the sqlite
@@ -1766,7 +1920,7 @@ def test_datasaver_complex_array_parameters_array(
 
 
 @pytest.mark.parametrize("bg_writing", [True, False])
-def test_datasaver_multidim_array(experiment, bg_writing) -> None:
+def test_datasaver_multidim_array(experiment: Experiment, bg_writing: bool) -> None:
     """
     Test that inserting multidim parameters as arrays works as expected
     """
@@ -1817,7 +1971,12 @@ def test_datasaver_multidim_array(experiment, bg_writing) -> None:
 @pytest.mark.parametrize("export", [True, False])
 @pytest.mark.parametrize("export_type", [DataExportType.CSV, DataExportType.NETCDF])
 def test_datasaver_export(
-    experiment, bg_writing, tmp_path_factory, export, export_type, mocker
+    experiment: Experiment,
+    bg_writing: bool,
+    tmp_path_factory: TempPathFactory,
+    export: bool,
+    export_type: DataExportType,
+    mocker: MockerFixture,
 ) -> None:
     """
     Test export data to csv after measurement ends
@@ -1877,7 +2036,7 @@ def test_datasaver_export(
 
 
 @pytest.mark.parametrize("bg_writing", [True, False])
-def test_datasaver_multidim_numeric(experiment, bg_writing) -> None:
+def test_datasaver_multidim_numeric(experiment: Experiment, bg_writing: bool) -> None:
     """
     Test that inserting multidim parameters as numeric works as expected
     """
@@ -1918,7 +2077,7 @@ def test_datasaver_multidim_numeric(experiment, bg_writing) -> None:
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_multidimarrayparameter_as_array(
-    SpectrumAnalyzer, bg_writing
+    SpectrumAnalyzer: DummyInstrument, bg_writing: bool
 ) -> None:
     """
     Test that inserting multidim Arrrayparameters as array works as expected
@@ -1965,7 +2124,7 @@ def test_datasaver_multidimarrayparameter_as_array(
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_multidimarrayparameter_as_numeric(
-    SpectrumAnalyzer, bg_writing
+    SpectrumAnalyzer: DummyInstrument, bg_writing: bool
 ) -> None:
     """
     Test that storing a multidim Array parameter as numeric unravels the
@@ -2012,7 +2171,7 @@ def test_datasaver_multidimarrayparameter_as_numeric(
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_multi_parameters_scalar(
-    channel_array_instrument, bg_writing
+    channel_array_instrument: DummyChannelInstrument, bg_writing: bool
 ) -> None:
     """
     Test that we can register multiparameters that are scalar.
@@ -2039,7 +2198,9 @@ def test_datasaver_multi_parameters_scalar(
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_datasaver_multi_parameters_array(channel_array_instrument, bg_writing) -> None:
+def test_datasaver_multi_parameters_array(
+    channel_array_instrument: DummyChannelInstrument, bg_writing: bool
+) -> None:
     """
     Test that we can register multiparameters that are array like.
     """
@@ -2082,7 +2243,7 @@ def test_datasaver_multi_parameters_array(channel_array_instrument, bg_writing) 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
 def test_datasaver_2d_multi_parameters_array(
-    channel_array_instrument, bg_writing
+    channel_array_instrument: DummyChannelInstrument, bg_writing: bool
 ) -> None:
     """
     Test that we can register multiparameters that are array like and 2D.
@@ -2149,7 +2310,9 @@ def test_datasaver_2d_multi_parameters_array(
 @pytest.mark.parametrize("storage_type", ["numeric", "array"])
 @settings(deadline=None, max_examples=10)
 @given(Ns=hst.lists(hst.integers(2, 10), min_size=2, max_size=5))
-def test_datasaver_arrays_of_different_length(storage_type, Ns, bg_writing) -> None:
+def test_datasaver_arrays_of_different_length(
+    storage_type: Literal["numeric", "array"], Ns: list[int], bg_writing: bool
+) -> None:
     """
     Test that we can save arrays of different length in a single call to
     datasaver.add_result
@@ -2169,13 +2332,13 @@ def test_datasaver_arrays_of_different_length(storage_type, Ns, bg_writing) -> N
 
     with meas.run(write_in_background=bg_writing) as datasaver:
         result_t = ("temperature", 70)
-        result_freqs = list(
+        result_freqs = [
             (f"freqs{n}", np.linspace(0, 1, Ns[n])) for n in range(no_of_signals)
-        )
-        result_sigs = list(
+        ]
+        result_sigs = [
             (f"signal{n}", np.random.default_rng().standard_normal(Ns[n]))
             for n in range(no_of_signals)
-        )
+        ]
         full_result: tuple[tuple[str, int | np.ndarray | str], ...] = tuple(
             result_freqs + result_sigs + [result_t]
         )
@@ -2193,7 +2356,9 @@ def test_datasaver_arrays_of_different_length(storage_type, Ns, bg_writing) -> N
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_save_complex_num(complex_num_instrument, bg_writing) -> None:
+def test_save_complex_num(
+    complex_num_instrument: DummyInstrument, bg_writing: bool
+) -> None:
     """
     Test that we can save various parameters mixed with complex parameters
     """
@@ -2280,7 +2445,9 @@ def test_save_complex_num(complex_num_instrument, bg_writing) -> None:
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_save_and_reload_complex_standalone(complex_num_instrument, bg_writing) -> None:
+def test_save_and_reload_complex_standalone(
+    complex_num_instrument: DummyInstrument, bg_writing: bool
+) -> None:
     param = complex_num_instrument.complex_num
     complex_num_instrument.setpoint(1)
     Parameter("test", set_cmd=None, get_cmd=lambda: 1 + 1j, vals=vals.ComplexNumbers())
@@ -2298,7 +2465,9 @@ def test_save_and_reload_complex_standalone(complex_num_instrument, bg_writing) 
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_save_complex_num_setpoints(complex_num_instrument, bg_writing) -> None:
+def test_save_complex_num_setpoints(
+    complex_num_instrument: DummyInstrument, bg_writing: bool
+) -> None:
     """
     Test that we can save a parameter with complex setpoints
     """
@@ -2326,7 +2495,9 @@ def test_save_complex_num_setpoints(complex_num_instrument, bg_writing) -> None:
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_save_complex_num_setpoints_array(complex_num_instrument, bg_writing) -> None:
+def test_save_complex_num_setpoints_array(
+    complex_num_instrument: DummyInstrument, bg_writing: bool
+) -> None:
     """
     Test that we can save an array parameter with complex setpoints
     """
@@ -2365,7 +2536,9 @@ def test_save_complex_num_setpoints_array(complex_num_instrument, bg_writing) ->
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_save_complex_as_num_raises(complex_num_instrument, bg_writing) -> None:
+def test_save_complex_as_num_raises(
+    complex_num_instrument: DummyInstrument, bg_writing: bool
+) -> None:
     setparam = complex_num_instrument.setpoint
     param = complex_num_instrument.complex_num
     meas = Measurement()
@@ -2386,7 +2559,9 @@ def test_save_complex_as_num_raises(complex_num_instrument, bg_writing) -> None:
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_save_numeric_as_complex_raises(complex_num_instrument, bg_writing) -> None:
+def test_save_numeric_as_complex_raises(
+    complex_num_instrument: DummyInstrument, bg_writing: bool
+) -> None:
     setparam = complex_num_instrument.setpoint
     param = complex_num_instrument.complex_num
     meas = Measurement()
@@ -2404,7 +2579,7 @@ def test_save_numeric_as_complex_raises(complex_num_instrument, bg_writing) -> N
             datasaver.add_result((setparam, setparam()), (param, setparam()))
 
 
-def test_parameter_inference(channel_array_instrument) -> None:
+def test_parameter_inference(channel_array_instrument: DummyChannelInstrument) -> None:
     chan = channel_array_instrument.channels[0]
     # default values
     assert Measurement._infer_paramtype(chan.temperature, None) == "numeric"
@@ -2440,7 +2615,7 @@ def test_parameter_inference(channel_array_instrument) -> None:
 
 @pytest.mark.parametrize("bg_writing", [True, False])
 @pytest.mark.usefixtures("experiment")
-def test_adding_parents(bg_writing, DAC) -> None:
+def test_adding_parents(bg_writing: bool, DAC: DummyInstrument) -> None:
     """
     Test that we can register a DataSet as the parent of another DataSet
     as created by the Measurement

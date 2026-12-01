@@ -1,6 +1,6 @@
 import ctypes
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from qcodes.instrument import Instrument, InstrumentBaseKWArgs, InstrumentChannel
 from qcodes.parameters import Parameter, create_on_off_val_mapping
@@ -42,7 +42,7 @@ class KeysightM9336AAWGChannel(InstrumentChannel["KeysightM9336A"]):
 
         self._catch_error = self.root_instrument._catch_error
 
-        self.output_term_config: Parameter = self.add_parameter(
+        self.output_term_config: Parameter[str, Self] = self.add_parameter(
             "output_term_config",
             label="Output Terminal Configuration",
             get_cmd=partial(
@@ -62,7 +62,7 @@ class KeysightM9336AAWGChannel(InstrumentChannel["KeysightM9336A"]):
         )
         """Parameter output_term_config"""
 
-        self.operation: Parameter = self.add_parameter(
+        self.operation: Parameter[str, Self] = self.add_parameter(
             "operation",
             label="Operating Mode",
             get_cmd=partial(
@@ -82,7 +82,7 @@ class KeysightM9336AAWGChannel(InstrumentChannel["KeysightM9336A"]):
         )
         """Parameter operation"""
 
-        self.output: Parameter = self.add_parameter(
+        self.output: Parameter[bool, Self] = self.add_parameter(
             "output",
             label="Output Enable",
             get_cmd=partial(
@@ -99,7 +99,7 @@ class KeysightM9336AAWGChannel(InstrumentChannel["KeysightM9336A"]):
         )
         """Parameter output"""
 
-        self.gain_config: Parameter = self.add_parameter(
+        self.gain_config: Parameter[str, Self] = self.add_parameter(
             "gain_config",
             label="AWG Gain Control Mode",
             set_cmd=self._set_gain_control,
@@ -110,7 +110,7 @@ class KeysightM9336AAWGChannel(InstrumentChannel["KeysightM9336A"]):
             },
         )
         """Parameter gain_config"""
-        self.gain: Parameter = self.add_parameter(
+        self.gain: Parameter[float, Self] = self.add_parameter(
             "gain",
             label="Composite Output Gain",
             set_cmd=self._set_gain,
@@ -119,7 +119,7 @@ class KeysightM9336AAWGChannel(InstrumentChannel["KeysightM9336A"]):
         )
         """Parameter gain"""
 
-        self.analog_gain: Parameter = self.add_parameter(
+        self.analog_gain: Parameter[float, Self] = self.add_parameter(
             "analog_gain",
             label="Analog Output Gain",
             vals=Numbers(0, 1.32),
@@ -128,7 +128,7 @@ class KeysightM9336AAWGChannel(InstrumentChannel["KeysightM9336A"]):
         )
         """Parameter analog_gain"""
 
-        self.digital_gain: Parameter = self.add_parameter(
+        self.digital_gain: Parameter[float, Self] = self.add_parameter(
             "digital_gain",
             label="Digital Output Gain",
             vals=Numbers(0, 1.0),
@@ -258,7 +258,6 @@ class KeysightM9336A(Instrument):
 
         self._address = bytes(address, "ascii")
         self._options = bytes(options, "ascii")
-        self._session = ctypes.c_int(0)
         self._dll_loc = dll_path
         self._dll = ctypes.cdll.LoadLibrary(self._dll_loc)
         self._channel = ctypes.create_string_buffer(b"Channel1")
@@ -294,16 +293,25 @@ class KeysightM9336A(Instrument):
             self._get_vi_string, KtMAwgDefs.KTMAWG_ATTR_INSTRUMENT_MANUFACTURER
         )
 
-        self._connect()
+        # Only assign the session once it has been opened successfully, so that
+        # close does not try to close a session that is not open.
+        self._session = self._connect()
 
         self.connect_message()
 
-    def _connect(self) -> None:
+    def _connect(self) -> ctypes.c_int:
+        """Open a session with the instrument and return it."""
+        session = ctypes.c_int(0)
         status = self._dll.KtMAwg_InitWithOptions(
-            self._address, 1, 1, self._options, ctypes.byref(self._session)
+            self._address, 1, 1, self._options, ctypes.byref(session)
         )
         if status:
+            # The session may have been opened anyway, e.g. if the status is a
+            # (positive) warning. As the instrument is not created, close it.
+            if session.value:
+                self._dll.KtMAwg_close(session)
             raise SystemError(f"connection to device failed! error: {status}")
+        return session
 
     def get_idn(self) -> dict[str, str | None]:
         """Generates the ``*IDN`` dictionary for qcodes"""
@@ -338,7 +346,7 @@ class KeysightM9336A(Instrument):
     def get_errors(self) -> dict[int, str]:
         error_code = ctypes.c_int(-1)
         error_message = ctypes.create_string_buffer(256)
-        error_dict = dict()
+        error_dict = {}
         while error_code.value != 0:
             status = self._dll.KtMAwg_error_query(
                 self._session, ctypes.byref(error_code), error_message
@@ -405,5 +413,8 @@ class KeysightM9336A(Instrument):
         return int(v.value)
 
     def close(self) -> None:
-        self._dll.KtMAwg_close(self._session)
+        # The instrument may already have been closed, or its initialization may
+        # have failed before opening the session.
+        if getattr(self, "_session", None) is not None:
+            self._dll.KtMAwg_close(self._session)
         super().close()

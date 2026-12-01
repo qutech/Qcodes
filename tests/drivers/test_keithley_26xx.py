@@ -1,3 +1,4 @@
+import logging
 from collections import Counter
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
@@ -7,16 +8,19 @@ import pytest
 
 from qcodes.dataset import LinSweep
 from qcodes.instrument_drivers.Keithley import (
+    Keithley2600,
     Keithley2600MeasurementStatus,
     Keithley2614B,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from qcodes.instrument_drivers.Keithley import Keithley2600Channel
 
 
 @pytest.fixture(scope="function", name="driver")
-def _make_driver():
+def _make_driver() -> "Generator[Keithley2614B, None, None]":
     driver = Keithley2614B(
         "Keithley_2600", address="GPIB::1::INSTR", pyvisa_sim_file="Keithley_2600.yaml"
     )
@@ -26,14 +30,16 @@ def _make_driver():
 
 
 @pytest.fixture(scope="function", name="smus")
-def _make_smus(driver):
+def _make_smus(
+    driver: Keithley2614B,
+) -> "Generator[tuple[Keithley2600Channel, ...], None, None]":
     smu_names = {"smua", "smub"}
-    assert smu_names == set(list(driver.submodules.keys()))
+    assert smu_names == set(driver.submodules.keys())
 
     yield tuple(getattr(driver, smu_name) for smu_name in smu_names)
 
 
-def test_idn(driver) -> None:
+def test_idn(driver: Keithley2614B) -> None:
     assert {
         "firmware": "3.0.0",
         "model": "2601B",
@@ -42,8 +48,31 @@ def test_idn(driver) -> None:
     } == driver.IDN()
 
 
-def test_smu_channels_and_their_parameters(driver) -> None:
-    assert {"smua", "smub"} == set(list(driver.submodules.keys()))
+def test_four_sim_addresses_have_independent_state() -> None:
+    voltages = {1: 1.5, 2: -0.5, 3: 0.25, 4: 2.0}
+    drivers: list[Keithley2600] = []
+    try:
+        for gpib_address in voltages:
+            drivers.append(
+                Keithley2600(
+                    f"Keithley_2600_{gpib_address}",
+                    address=f"GPIB::{gpib_address}::INSTR",
+                    pyvisa_sim_file="Keithley_2600.yaml",
+                )
+            )
+
+        for driver, voltage in zip(drivers, voltages.values(), strict=True):
+            driver.smua.volt(voltage)
+
+        for driver, voltage in zip(drivers, voltages.values(), strict=True):
+            assert driver.smua.volt() == voltage
+    finally:
+        for driver in drivers:
+            driver.close()
+
+
+def test_smu_channels_and_their_parameters(driver: Keithley2614B) -> None:
+    assert {"smua", "smub"} == set(driver.submodules.keys())
 
     for smu_name in ("smua", "smub"):
         smu = getattr(driver, smu_name)
@@ -73,6 +102,10 @@ def test_smu_channels_and_their_parameters(driver) -> None:
         assert 0.0 == smu.nplc()
         smu.nplc(2.3)
         assert smu.nplc() == 2.3
+
+        assert smu.four_wire_measurement() is False
+        smu.four_wire_measurement(True)
+        assert smu.four_wire_measurement() is True
 
         assert 0.0 == smu.sourcerange_v()
         some_valid_sourcerange_v = driver._vranges[smu.model][2]
@@ -148,7 +181,23 @@ def test_smu_channels_and_their_parameters(driver) -> None:
         assert smu.time_axis == smu.timetrace.setpoints[0]
 
 
-def test_setting_source_voltage_range_disables_autorange(smus) -> None:
+def test_snapshot_updates_every_parameter(
+    driver: Keithley2614B, caplog: pytest.LogCaptureFixture
+) -> None:
+    # a query missing from the sim file waits for the VISA timeout and is only logged
+    with caplog.at_level(logging.WARNING):
+        driver.snapshot(update="All")
+
+    assert not [
+        record.getMessage()
+        for record in caplog.records
+        if "Could not update parameter" in record.getMessage()
+    ]
+
+
+def test_setting_source_voltage_range_disables_autorange(
+    smus: "tuple[Keithley2600Channel, ...]",
+) -> None:
     for smu in smus:
         smu.source_autorange_v_enabled(True)
         assert smu.source_autorange_v_enabled() is True
@@ -157,7 +206,9 @@ def test_setting_source_voltage_range_disables_autorange(smus) -> None:
         assert smu.source_autorange_v_enabled() is False
 
 
-def test_setting_measure_voltage_range_disables_autorange(smus) -> None:
+def test_setting_measure_voltage_range_disables_autorange(
+    smus: "tuple[Keithley2600Channel, ...]",
+) -> None:
     for smu in smus:
         smu.measure_autorange_v_enabled(True)
         assert smu.measure_autorange_v_enabled() is True
@@ -166,7 +217,9 @@ def test_setting_measure_voltage_range_disables_autorange(smus) -> None:
         assert smu.measure_autorange_v_enabled() is False
 
 
-def test_setting_source_current_range_disables_autorange(smus) -> None:
+def test_setting_source_current_range_disables_autorange(
+    smus: "tuple[Keithley2600Channel, ...]",
+) -> None:
     for smu in smus:
         smu.source_autorange_i_enabled(True)
         assert smu.source_autorange_i_enabled() is True
@@ -175,7 +228,9 @@ def test_setting_source_current_range_disables_autorange(smus) -> None:
         assert smu.source_autorange_i_enabled() is False
 
 
-def test_setting_measure_current_range_disables_autorange(smus) -> None:
+def test_setting_measure_current_range_disables_autorange(
+    smus: "tuple[Keithley2600Channel, ...]",
+) -> None:
     for smu in smus:
         smu.measure_autorange_i_enabled(True)
         assert smu.measure_autorange_i_enabled() is True
@@ -184,7 +239,7 @@ def test_setting_measure_current_range_disables_autorange(smus) -> None:
         assert smu.measure_autorange_i_enabled() is False
 
 
-def test_fast_sweep_parameters(smus) -> None:
+def test_fast_sweep_parameters(smus: "tuple[Keithley2600Channel, ...]") -> None:
     for smu in smus:
         smu = cast("Keithley2600Channel", smu)
 
@@ -216,7 +271,7 @@ def test_fast_sweep_parameters(smus) -> None:
         np.testing.assert_array_almost_equal(setpoints, expected_setpoints)
 
 
-def test_fastsweep(driver) -> None:
+def test_fastsweep(driver: Keithley2614B) -> None:
     smu = driver.smua
 
     # Configure the fastsweep using LinSweep
@@ -233,7 +288,7 @@ def test_fastsweep(driver) -> None:
     np.testing.assert_array_equal(result, fake_data)
 
 
-def test_fastsweep_2d_parameters(driver) -> None:
+def test_fastsweep_2d_parameters(driver: Keithley2614B) -> None:
     """Test 2D fastsweep configuration with inner and outer sweeps."""
     smua = driver.smua
     smub = driver.smub
@@ -267,7 +322,7 @@ def test_fastsweep_2d_parameters(driver) -> None:
     assert smua.fastsweep.setpoints[1] is smua.fastsweep_inner_setpoints
 
 
-def test_fastsweep_2d_execution(driver) -> None:
+def test_fastsweep_2d_execution(driver: Keithley2614B) -> None:
     """Test 2D fastsweep returns correctly shaped data."""
     smua = driver.smua
     smub = driver.smub
@@ -292,7 +347,7 @@ def test_fastsweep_2d_execution(driver) -> None:
     np.testing.assert_array_equal(result.flatten(), fake_data)
 
 
-def test_fastsweep_channel_detection(driver) -> None:
+def test_fastsweep_channel_detection(driver: Keithley2614B) -> None:
     """Test that channels are correctly detected from LinSweep parameters."""
     smua = driver.smua
     smub = driver.smub
@@ -317,7 +372,7 @@ def test_fastsweep_channel_detection(driver) -> None:
     assert result.shape == (5, 10)
 
 
-def test_fastsweep_reconfigure_creates_fresh_setpoints(driver) -> None:
+def test_fastsweep_reconfigure_creates_fresh_setpoints(driver: Keithley2614B) -> None:
     """Test that calling setup_fastsweep twice creates fresh setpoint parameters.
 
     Regression test: previously, setpoint parameters were reused and their

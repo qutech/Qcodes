@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import time
 import weakref
-from typing import TYPE_CHECKING, Any, Protocol, overload
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, overload
 
 from qcodes.utils import strip_attrs
 from qcodes.validators import Anything
@@ -29,6 +30,29 @@ class InstrumentProtocol(Protocol):
     def ask(self, cmd: str) -> str: ...
 
     def write(self, cmd: str) -> None: ...
+
+
+class _InstrumentState(Enum):
+    """The stages of the lifecycle of an :class:`Instrument`."""
+
+    CREATED = auto()
+    """
+    The instrument has been created, but ``Instrument.__init__`` has not
+    completed, so it has no name, parameters or logger yet.
+    """
+    OPEN = auto()
+    """``Instrument.__init__`` has completed and the instrument is not closed."""
+    CLOSED = auto()
+    """
+    The instrument has been closed and its attributes stripped, or its
+    initialization failed and closing it has been attempted.
+    """
+    FINALIZING = auto()
+    """
+    The instrument is being closed by the garbage collector, which runs at an
+    arbitrary point in time and on any thread, possibly in the middle of other
+    logging, so the instrument must not log.
+    """
 
 
 # a metaclass that overrides __call__ means that we lose
@@ -57,16 +81,19 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
 
     """
 
-    _all_instruments: weakref.WeakValueDictionary[str, Instrument] = (
+    _all_instruments: ClassVar[weakref.WeakValueDictionary[str, Instrument]] = (
         weakref.WeakValueDictionary()
     )
     _type: type[Instrument] | None = None
-    _instances: weakref.WeakSet[Instrument] = weakref.WeakSet()
+    _instances: ClassVar[weakref.WeakSet[Instrument]] = weakref.WeakSet()
+    # Name mangled so that it cannot clash with attributes of subclasses.
+    __state: _InstrumentState = _InstrumentState.CREATED
 
     def __init__(self, name: str, **kwargs: Unpack[InstrumentBaseKWArgs]) -> None:
         self._t0 = time.time()
 
         super().__init__(name=name, **kwargs)
+        self.__state = _InstrumentState.OPEN
 
         self.IDN = self.add_parameter("IDN", get_cmd=self.get_idn, vals=Anything())
         """
@@ -148,22 +175,68 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
         """Simplified repr giving just the class and name."""
         return f"<{type(self).__name__}: {self.name}>"
 
-    def __del__(self) -> None:
-        """Close the instrument and remove its instance record."""
+    def __del__(
+        self,
+        # Bound as default arguments, like e.g. subprocess.Popen.__del__ does,
+        # so that this also works late in the interpreter shutdown, when the
+        # globals of modules may already have been cleared.
+        _closed: _InstrumentState = _InstrumentState.CLOSED,
+        _finalizing: _InstrumentState = _InstrumentState.FINALIZING,
+    ) -> None:
+        """
+        Close the instrument if it is garbage collected without having been
+        closed, so that its resources are freed.
+
+        Do not rely on this: always close instruments explicitly with
+        :meth:`close` (or :meth:`close_all`). As instruments reference
+        themselves through their parameters, they are normally only garbage
+        collected when the cyclic garbage collector runs, which may be much
+        later and on any thread. At that point, connections that are closed by
+        a finalizer, such as the VISA handle of a :class:`.VisaInstrument`, may
+        already have been closed, so :meth:`close` may no longer be able to
+        communicate with the instrument.
+        """
+        if self.__state is _closed:
+            # Closing it again would rerun the close methods of subclasses at
+            # an arbitrary point in time, possibly after the name or the
+            # resources of the instrument have been reused.
+            return
+        # This disables the instrument loggers while closing the instrument, see
+        # _being_closed_by_garbage_collector.
+        self.__state = _finalizing
         try:
             self.close()
-        except BaseException:
+        except BaseException:  # noqa: BLE001, S110
+            # we want to avoid __del__ raising any exceptions
+            # it might be possible to avoid this see
+            # https://docs.python.org/3/reference/datamodel.html#object.__del
+            # however that would require careful testing.
             pass
+
+    @property
+    def _being_closed_by_garbage_collector(self) -> bool:
+        return self.__state is _InstrumentState.FINALIZING
 
     def close(self) -> None:
         """
         Irreversibly stop this instrument and free its resources.
 
+        Closing an instrument that has already been closed does nothing.
+
         Subclasses should override this if they have other specific
-        resources to close.
+        resources to close, and call this method at the end. Their close
+        methods must also work if the instrument has already been closed,
+        i.e. its attributes have been stripped, or if its initialization
+        failed before all its attributes were set.
         """
+        if self.__state is _InstrumentState.CLOSED:
+            return
         if hasattr(self, "connection") and hasattr(self.connection, "close"):
             self.connection.close()
+
+        # Unregister the instrument before stripping it, so that a stripped
+        # and therefore unusable instrument is never left registered.
+        self.remove_instance(self)
 
         # check for the existense first since this may already
         # have been striped e.g. if the instrument has been closed once before
@@ -176,11 +249,58 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
                 for channel in channellist:
                     strip_attrs(channel, whitelist=["_short_name", "_parent"])
 
-        strip_attrs(self, whitelist=["_short_name"])
-        self.remove_instance(self)
+        # Keep the state while stripping the attributes, so that the instrument
+        # loggers stay disabled if the garbage collector is closing the
+        # instrument, e.g. when deleting an attribute runs code that logs.
+        strip_attrs(self, whitelist=["_short_name", "_Instrument__state"])
+        self.__state = _InstrumentState.CLOSED
+
+    def _close_after_failed_initialization(self, error: BaseException) -> None:
+        """
+        Close the instrument after its initialization raised ``error``.
+
+        This is called by the metaclass, also if registering the instrument
+        failed, so that the resources that the
+        instrument acquired before the failure are freed right away. As the
+        instrument may only be partly initialized, closing it may fail too.
+        That is noted on ``error`` rather than raised, so that the caller still
+        sees why the initialization failed. Closing is not retried when the
+        instrument is garbage collected, since it would most likely fail in the
+        same way.
+
+        An instrument whose initialization failed before
+        ``Instrument.__init__`` completed, e.g. because a driver validates its
+        arguments before calling it, is not closed: it has no name, parameters
+        or logger, which close methods rely on, so closing it would only fail
+        too.
+        """
+        if self.__state is not _InstrumentState.OPEN:
+            # Either closed by the subclass itself before raising, or
+            # Instrument.__init__ has not completed.
+            self.__state = _InstrumentState.CLOSED
+            return
+        try:
+            self.close()
+        except Exception as close_error:  # noqa: BLE001
+            # Any failure is added to the error of the initialization, which
+            # is what the caller needs to see. A KeyboardInterrupt or other
+            # BaseException raised while closing, e.g. by pressing Ctrl+C
+            # again, propagates instead, with the error of the initialization
+            # as its context.
+            error.add_note(
+                f"Closing the {type(self).__name__} instrument after its failed "
+                f"initialization also failed: {close_error!r}"
+            )
+        finally:
+            self.__state = _InstrumentState.CLOSED
 
     @classmethod
-    def close_all(cls) -> None:
+    def close_all(
+        cls,
+        *,
+        log_status: bool = False,
+        only_subclasses: bool = False,
+    ) -> None:
         """
         Try to close all instruments registered in
         ``_all_instruments`` This is handy for use with atexit to
@@ -190,15 +310,31 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
         Examples:
             >>> atexit.register(qc.Instrument.close_all())
 
+        Args:
+            log_status: If True, log the status of closing each instrument. Set this to False
+              if you want to avoid logging during interpreter shutdown, which can cause errors.
+            only_subclasses: If True, only close instruments that are subclasses of the class
+              on which this method is called. If False, close all instruments regardless of class.
+
         """
-        log.info("Closing all registered instruments")
+        if log_status:
+            log.info("Closing all registered instruments")
         for inststr in list(cls._all_instruments):
             try:
                 inst: Instrument = cls.find_instrument(inststr)
-                log.info("Closing %s", inststr)
-                inst.close()
+                if (
+                    only_subclasses and issubclass(type(inst), cls)
+                ) or not only_subclasses:
+                    should_be_closed = True
+                else:
+                    should_be_closed = False
+                if should_be_closed:
+                    if log_status:
+                        log.info("Closing %s", inststr)
+                    inst.close()
             except Exception:
-                log.exception("Failed to close %s, ignored", inststr)
+                if log_status:
+                    log.exception("Failed to close %s, ignored", inststr)
 
     @classmethod
     def record_instance(cls, instance: Instrument) -> None:
@@ -260,15 +396,39 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
             instance: The instance to remove
 
         """
+        if weakref.getweakrefcount(instance) == 0:
+            # Instances are only recorded through weak references, so there is
+            # nothing to remove. Leave the records alone then, since this is
+            # also the case when the garbage collector finalizes (and thereby
+            # closes) the instance in the middle of another operation, which
+            # may be an iteration over the records. Before Python 3.14, weak
+            # containers postpone removing dead entries while being iterated
+            # over, but most of their methods apply postponed removals right
+            # away, which would make the interrupted iteration fail with
+            # "RuntimeError: dictionary changed size during iteration".
+            # Those Python versions clear all weak references to an object
+            # before finalizing it. Python 3.15 keeps weak references without
+            # callbacks until after finalizing (python/cpython#135552), but
+            # from Python 3.14 weak containers iterate over a copy
+            # (python/cpython#89967), so updating the records is safe there.
+            return
+
         if instance in getattr(cls, "_instances", weakref.WeakSet()):
             cls._instances.remove(instance)
 
-        # remove from all_instruments too, but don't depend on the
-        # name to do it, in case name has changed or been deleted
+        # Look the instance up by name instead of iterating over all
+        # instruments, which a garbage collection could interrupt as described
+        # above. The identity check ensures that we never remove another
+        # instrument registered under the same name, e.g. when an instrument is
+        # closed again after its name has been reused.
+        try:
+            name = instance.name
+        except AttributeError:
+            # The instance was not initialized far enough to be registered.
+            return
         all_ins = cls._all_instruments
-        for name, ref in list(all_ins.items()):
-            if ref is instance:
-                del all_ins[name]
+        if all_ins.get(name) is instance:
+            del all_ins[name]
 
     @overload
     @classmethod
@@ -344,7 +504,7 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
             if instrument_is_not_found:
                 instrument_exists = False
             else:
-                raise exception
+                raise
 
         return instrument_exists
 
@@ -358,16 +518,15 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
             instr_instance: Instance of an Instrument class or its subclass.
 
         """
-        if (
+        is_valid = (
             isinstance(instr_instance, Instrument)
             and instr_instance in instr_instance.instances()
-        ):
-            # note that it is important to call `instances` on the instance
-            # object instead of `Instrument` class, because instances of
-            # Instrument subclasses are recorded inside their subclasses; see
-            # `instances` for more information
-            return True
-        return False
+        )
+        # note that it is important to call `instances` on the instance
+        # object instead of `Instrument` class, because instances of
+        # Instrument subclasses are recorded inside their subclasses; see
+        # `instances` for more information
+        return is_valid
 
     # `write_raw` and `ask_raw` are the interface to hardware                #
     # `write` and `ask` are standard wrappers to help with error reporting   #
@@ -396,7 +555,7 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
                 *e.args,
                 f"writing {cmd!r} to {self!r}",
             )
-            raise e
+            raise
 
     def write_raw(self, cmd: str) -> None:
         """
@@ -440,7 +599,7 @@ class Instrument(InstrumentBase, metaclass=instrument_meta_class):
 
         except Exception as e:
             e.args = (*e.args, f"asking {cmd!r} to {self!r}")
-            raise e
+            raise
 
     def ask_raw(self, cmd: str) -> str:
         """
@@ -504,16 +663,3 @@ def find_or_create_instrument[T: "Instrument"](
             instrument.connect_message()  # prints the message
 
     return instrument
-
-
-if not TYPE_CHECKING:
-    from typing import TypeVar
-
-    from qcodes.utils.deprecate import _make_deprecated_typevars_getattr
-
-    __getattr__ = _make_deprecated_typevars_getattr(
-        __name__,
-        {
-            "T": TypeVar("T", bound="Instrument"),
-        },
-    )

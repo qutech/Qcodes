@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
@@ -23,7 +23,6 @@ class AbstractSweep[T: np.generic](ABC):
         """
         Returns an array of setpoint values for this sweep.
         """
-        pass
 
     @property
     @abstractmethod
@@ -31,7 +30,6 @@ class AbstractSweep[T: np.generic](ABC):
         """
         Returns the Qcodes sweep parameter.
         """
-        pass
 
     @property
     @abstractmethod
@@ -39,7 +37,6 @@ class AbstractSweep[T: np.generic](ABC):
         """
         Delay between two consecutive sweep points.
         """
-        pass
 
     @property
     @abstractmethod
@@ -47,7 +44,6 @@ class AbstractSweep[T: np.generic](ABC):
         """
         Number of sweep points.
         """
-        pass
 
     @property
     @abstractmethod
@@ -55,7 +51,6 @@ class AbstractSweep[T: np.generic](ABC):
         """
         Actions to be performed after setting param to its setpoint.
         """
-        pass
 
     @property
     def get_after_set(self) -> bool:
@@ -279,13 +274,3 @@ class TogetherSweep:
     @property
     def num_points(self) -> int:
         return self.sweeps[0].num_points
-
-
-if not TYPE_CHECKING:
-    from qcodes.utils.deprecate import _make_deprecated_typevars_getattr
-
-    _deprecated_typevars: dict[str, TypeVar] = {
-        "T": TypeVar("T", bound=np.generic),
-    }
-
-    __getattr__ = _make_deprecated_typevars_getattr(__name__, _deprecated_typevars)
